@@ -2,6 +2,7 @@
 #include "logi_bolt.h"
 #include "usb_manager.h"
 #include "usb_device_engine.h"
+#include "led_indicator.h"
 
 static bool s_capsLockLedState = false;
 static uint8_t s_usbClientLedState = 0;
@@ -274,19 +275,150 @@ void sendMacLockShortcut(uint16_t connHandle) {
     }, "lockTask", 4096, (void*)(uintptr_t)connHandle, 1, NULL);
 }
 
-// --- macOS Hardware Macro Interception (Win+Shift+S -> Cmd+Shift+4, Win+L -> Ctrl+Cmd+Q) ---
+// --- Multi-PC Active Layout Lock (Double-Tap Lock within 600ms) ---
+constexpr uint32_t LOCK_DOUBLE_TAP_WINDOW_MS = 600;
+static uint32_t s_lastLockTapTimeMs = 0;
+static uint16_t s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+static bool s_prevWasWinL = false;
+static bool s_prevWasConsumerLock = false;
+static volatile bool s_lockAllTaskBusy = false;
+
+static void lockAllActiveLayoutPcs(uint16_t skipConnHandle) {
+    if (s_lockAllTaskBusy) return;
+    s_lockAllTaskBusy = true;
+
+    xTaskCreate([](void* param) {
+        uint16_t skipConn = (uint16_t)(uintptr_t)param;
+        struct LockTarget {
+            uint16_t connHandle;
+            int os;
+            char mac[18];
+        };
+        LockTarget targets[MAX_SUPPORTED_KVM_CLIENTS];
+        int targetCount = 0;
+
+        for (int i = 0; i < monitorCount; i++) {
+            String mac = monitors[i].mac;
+            if (mac.length() == 0) continue;
+
+            uint16_t conn = getTargetConnHandle(mac);
+            if (conn == BLE_HS_CONN_HANDLE_NONE || conn == skipConn) continue;
+
+            bool alreadyAdded = false;
+            for (int t = 0; t < targetCount; t++) {
+                if (targets[t].connHandle == conn) {
+                    alreadyAdded = true;
+                    break;
+                }
+            }
+            if (!alreadyAdded && targetCount < MAX_SUPPORTED_KVM_CLIENTS) {
+                targets[targetCount].connHandle = conn;
+                targets[targetCount].os = monitors[i].os;
+                strncpy(targets[targetCount].mac, mac.c_str(), sizeof(targets[targetCount].mac) - 1);
+                targets[targetCount].mac[sizeof(targets[targetCount].mac) - 1] = '\0';
+                targetCount++;
+            }
+        }
+
+        if (targetCount == 0) {
+            logPrint("[LOCK ALL] All connected PCs in active layout are already locked.");
+            s_lockAllTaskBusy = false;
+            vTaskDelete(NULL);
+            return;
+        }
+
+        uint8_t zeroReport[8] = { 0 };
+        for (int t = 0; t < targetCount; t++) {
+            sendHidReport(keyboardInputChar, targets[t].connHandle, zeroReport, sizeof(zeroReport));
+        }
+        vTaskDelay(pdMS_TO_TICKS(15));
+
+        uint8_t macLockPress[8] = { 0x09, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00 }; // Ctrl + Cmd + Q
+        uint8_t winLockPress[8] = { 0x08, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00 }; // Win + L
+
+        for (int t = 0; t < targetCount; t++) {
+            const uint8_t* pressRep = (targets[t].os == OS_MAC) ? macLockPress : winLockPress;
+            sendHidReport(keyboardInputChar, targets[t].connHandle, pressRep, 8);
+            logPrint("[LOCK ALL] 🔒 Sent %s press to %s (conn: %d)",
+                     targets[t].os == OS_MAC ? "Ctrl+Cmd+Q (macOS)" : "Win+L (Windows)",
+                     targets[t].mac, targets[t].connHandle);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(60));
+
+        for (int t = 0; t < targetCount; t++) {
+            sendHidReport(keyboardInputChar, targets[t].connHandle, zeroReport, sizeof(zeroReport));
+        }
+        logPrint("[LOCK ALL] ✅ Locked %d additional PC(s) in active layout!", targetCount);
+
+        s_lockAllTaskBusy = false;
+        vTaskDelete(NULL);
+    }, "lockAllTask", 4096, (void*)(uintptr_t)skipConnHandle, 1, NULL);
+}
+
+// --- Hardware Macro Interception (Double-Tap Lock All, Win+Shift+S -> Cmd+Shift+4, Win+L -> Ctrl+Cmd+Q) ---
 static bool s_snipSuppressUntilRelease = false;
 static bool s_lockSuppressUntilRelease = false;
 
 static bool checkSpecialMacCombos(uint8_t rawMods, uint8_t* rep8, int targetOs, uint16_t targetConn) {
-    if (targetOs != OS_MAC) return false;
-
     bool hasKeys = false;
+    bool hasKeyL = false;
+    int nonZeroKeys = 0;
     for (int i = 2; i < 8; i++) {
         if (rep8[i] != 0) {
             hasKeys = true;
-            break;
+            nonZeroKeys++;
+            if (rep8[i] == 0x0F) { // 'l'
+                hasKeyL = true;
+            }
         }
+    }
+
+    // Track rising edge of Win + L (MX Keys S Lock key macro) across both Windows and macOS
+    bool isWinAlone = (rawMods & (0x08 | 0x80)) && !(rawMods & (0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40));
+    bool isWinLCombo = isWinAlone && hasKeyL && (nonZeroKeys == 1);
+    bool isWinLRisingEdge = isWinLCombo && !s_prevWasWinL;
+    if (isWinLCombo) {
+        s_prevWasWinL = true;
+    } else if (!hasKeyL) {
+        s_prevWasWinL = false;
+    }
+
+    if (isWinLRisingEdge) {
+        uint32_t now = millis();
+        bool isDoubleTap = (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS));
+        if (isDoubleTap) {
+            uint16_t alreadyLockedConn = s_firstTapLockedConn;
+            s_lastLockTapTimeMs = 0;
+            s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+            logPrint("[LOCK ALL] 🔒🔒 Double-tap Lock detected! Locking all PCs in active layout...");
+            led_trigger_bright_pulse(targetOs);
+            lockAllActiveLayoutPcs(alreadyLockedConn);
+
+            if (targetOs == OS_MAC) {
+                s_lockSuppressUntilRelease = true;
+                uint8_t zeroReport[8] = { 0 };
+                sendHidReport(keyboardInputChar, targetConn, zeroReport, sizeof(zeroReport));
+                return true;
+            }
+            return false;
+        } else {
+            s_lastLockTapTimeMs = now;
+            s_firstTapLockedConn = targetConn;
+            if (targetOs == OS_MAC) {
+                logPrint("[MAC LOCK] Intercepted Win+L -> Triggering Ctrl+Cmd+Q on macOS!");
+                s_lockSuppressUntilRelease = true;
+                sendMacLockShortcut(targetConn);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if (targetOs != OS_MAC) return false;
+
+    if (isWinLCombo) {
+        return true; // Suppress repeated Win+L frames on macOS while held
     }
 
     if (!hasKeys) {
@@ -307,25 +439,13 @@ static bool checkSpecialMacCombos(uint8_t rawMods, uint8_t* rep8, int targetOs, 
         return false;
     }
 
-    // 1. Check Win + Shift + S -> Screen Snip on macOS (Cmd + Shift + 4)
+    // Check Win + Shift + S -> Screen Snip on macOS (Cmd + Shift + 4)
     if ((rawMods & (0x08 | 0x80)) && (rawMods & (0x02 | 0x20))) { // Win + Shift
         for (int i = 2; i < 8; i++) {
             if (rep8[i] == 0x16) { // 's'
                 logPrint("[MAC SNIP] Intercepted Win+Shift+S -> Triggering Cmd+Shift+4 on macOS!");
                 s_snipSuppressUntilRelease = true;
                 sendMacScreenshotShortcut(targetConn);
-                return true;
-            }
-        }
-    }
-
-    // 2. Check Win + L -> Lock Screen on macOS (Control + Command + Q)
-    if ((rawMods & (0x08 | 0x80)) && !(rawMods & (0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40))) { // Win alone
-        for (int i = 2; i < 8; i++) {
-            if (rep8[i] == 0x0F) { // 'l'
-                logPrint("[MAC LOCK] Intercepted Win+L -> Triggering Ctrl+Cmd+Q on macOS!");
-                s_lockSuppressUntilRelease = true;
-                sendMacLockShortcut(targetConn);
                 return true;
             }
         }
@@ -508,6 +628,10 @@ void resetKeyboardPressedState() {
     s_ctrlShiftArmed = false;
     s_ctrlShiftOtherKey = false;
     s_lastRawMods = 0;
+    s_prevWasWinL = false;
+    s_prevWasConsumerLock = false;
+    s_snipSuppressUntilRelease = false;
+    s_lockSuppressUntilRelease = false;
 }
 
 // ============================================================================
@@ -1025,10 +1149,34 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
         // Consumer Control report (Media keys, 2 bytes)
         uint16_t rawUsage = (uint16_t)(pData[0] | (pData[1] << 8));
         uint16_t consumerUsage = translateConsumerUsage(rawUsage);
+        bool isLockUsage = (consumerUsage == HID_USAGE_CONSUMER_AL_LOCK || consumerUsage == HID_USAGE_SYSTEM_SLEEP);
+        if (!isLockUsage && consumerUsage == 0) {
+            s_prevWasConsumerLock = false;
+        }
         if (consumerUsage == HID_USAGE_CONSUMER_AL_CALCULATOR && targetOs == OS_MAC) {
             sendMacCalculatorShortcut(targetConn);
-        } else if ((consumerUsage == HID_USAGE_CONSUMER_AL_LOCK || consumerUsage == HID_USAGE_SYSTEM_SLEEP) && targetOs == OS_MAC) {
-            sendMacLockShortcut(targetConn);
+        } else if (isLockUsage) {
+            if (!s_prevWasConsumerLock) {
+                s_prevWasConsumerLock = true;
+                uint32_t now = millis();
+                if (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS)) {
+                    uint16_t alreadyLockedConn = s_firstTapLockedConn;
+                    s_lastLockTapTimeMs = 0;
+                    s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+                    logPrint("[LOCK ALL] 🔒🔒 Double-tap Consumer Lock detected! Locking all PCs in active layout...");
+                    led_trigger_bright_pulse(targetOs);
+                    lockAllActiveLayoutPcs(alreadyLockedConn);
+                } else {
+                    s_lastLockTapTimeMs = now;
+                    s_firstTapLockedConn = targetConn;
+                    if (targetOs == OS_MAC) {
+                        sendMacLockShortcut(targetConn);
+                    } else {
+                        uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
+                        sendHidReport(mediaInputChar, targetConn, transRep, 2);
+                    }
+                }
+            }
         } else {
             uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
             sendHidReport(mediaInputChar, targetConn, transRep, 2);
@@ -1039,10 +1187,34 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
         // Consumer Control report with Report ID prepended
         uint16_t rawUsage = (uint16_t)(pData[1] | (pData[2] << 8));
         uint16_t consumerUsage = translateConsumerUsage(rawUsage);
+        bool isLockUsage = (consumerUsage == HID_USAGE_CONSUMER_AL_LOCK || consumerUsage == HID_USAGE_SYSTEM_SLEEP);
+        if (!isLockUsage && consumerUsage == 0) {
+            s_prevWasConsumerLock = false;
+        }
         if (consumerUsage == HID_USAGE_CONSUMER_AL_CALCULATOR && targetOs == OS_MAC) {
             sendMacCalculatorShortcut(targetConn);
-        } else if ((consumerUsage == HID_USAGE_CONSUMER_AL_LOCK || consumerUsage == HID_USAGE_SYSTEM_SLEEP) && targetOs == OS_MAC) {
-            sendMacLockShortcut(targetConn);
+        } else if (isLockUsage) {
+            if (!s_prevWasConsumerLock) {
+                s_prevWasConsumerLock = true;
+                uint32_t now = millis();
+                if (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS)) {
+                    uint16_t alreadyLockedConn = s_firstTapLockedConn;
+                    s_lastLockTapTimeMs = 0;
+                    s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+                    logPrint("[LOCK ALL] 🔒🔒 Double-tap Consumer Lock detected! Locking all PCs in active layout...");
+                    led_trigger_bright_pulse(targetOs);
+                    lockAllActiveLayoutPcs(alreadyLockedConn);
+                } else {
+                    s_lastLockTapTimeMs = now;
+                    s_firstTapLockedConn = targetConn;
+                    if (targetOs == OS_MAC) {
+                        sendMacLockShortcut(targetConn);
+                    } else {
+                        uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
+                        sendHidReport(mediaInputChar, targetConn, transRep, 2);
+                    }
+                }
+            }
         } else {
             uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
             sendHidReport(mediaInputChar, targetConn, transRep, 2);

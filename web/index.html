@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <script>
-    const BUILD_VERSION = 308;
+    const BUILD_VERSION = 309;
     document.write('<title>ESP32 Bluetooth KVM Switcher v' + BUILD_VERSION + ' - Configuration Center</title>');
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -419,6 +419,46 @@
       cursor: default;
       touch-action: none;
     }
+
+    /* Strict Fixed-Width Monospace Override (prevents global * { font-family: Outfit } from affecting logs) */
+    #liveLogConsole,
+    #liveLogConsole *,
+    #logsStorageBadge,
+    #logsLiveClockBadge,
+    .logs-mono,
+    .logs-mono * {
+      font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace !important;
+      font-variant-numeric: tabular-nums;
+    }
+
+    #liveLogConsole::-webkit-scrollbar,
+    #logsListContainer::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    #liveLogConsole::-webkit-scrollbar-track,
+    #logsListContainer::-webkit-scrollbar-track {
+      background: rgba(15, 23, 42, 0.55);
+      border-radius: 4px;
+    }
+    #liveLogConsole::-webkit-scrollbar-thumb,
+    #logsListContainer::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.28);
+      border-radius: 4px;
+    }
+    #liveLogConsole::-webkit-scrollbar-thumb:hover,
+    #logsListContainer::-webkit-scrollbar-thumb:hover {
+      background: rgba(56, 189, 248, 0.55);
+    }
+    #liveLogConsole::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+
+    .logs-resize-handle {
+      position: absolute;
+      z-index: 10;
+      user-select: none;
+    }
   </style>
 </head>
 <body>
@@ -479,6 +519,12 @@
       <!-- Settings Modal Button (Material Gear Icon) -->
       <button class="icon-btn" id="btnOpenSettings" onclick="openSettingsModal()" title="Settings">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+      </button>
+
+      <!-- Session Logs Modal Button (Material Design Style) -->
+      <button class="icon-btn" id="btnOpenLogs" onclick="openLogsModal()" title="Session Logs" style="width: auto; padding: 0 8px; gap: 5px; font-size: 11px; font-weight: 600;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+        <span>Logs</span>
       </button>
       
       <!-- Hidden Native File Input for Cross-Platform Restore -->
@@ -751,6 +797,89 @@
     </div>
   </div>
   <div id="settingsModalBackdrop" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); z-index: 100001;" onclick="closeSettingsModal()"></div>
+
+  <!-- Floating Draggable & Resizable Logs Window (Material Design 3 Dark Style) -->
+  <div id="logsModal" onclick="event.stopPropagation()" style="display: none; flex-direction: column; position: fixed; top: 80px; left: 80px; background: rgba(15, 23, 42, 0.98); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid rgba(56, 189, 248, 0.5); box-shadow: 0 25px 50px rgba(0,0,0,0.85); border-radius: 12px; width: 420px; height: 360px; min-width: 360px; min-height: 230px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: hidden; z-index: 100002; padding: 14px 16px 14px 16px;">
+    <!-- 8-Way Edge & Corner Resize Handles -->
+    <div class="logs-resize-handle" data-resize="n"  style="top: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize;"></div>
+    <div class="logs-resize-handle" data-resize="s"  style="bottom: 0; left: 10px; right: 14px; height: 6px; cursor: ns-resize;"></div>
+    <div class="logs-resize-handle" data-resize="w"  style="left: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize;"></div>
+    <div class="logs-resize-handle" data-resize="e"  style="right: 0; top: 10px; bottom: 14px; width: 6px; cursor: ew-resize;"></div>
+    <div class="logs-resize-handle" data-resize="nw" style="top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize;"></div>
+    <div class="logs-resize-handle" data-resize="ne" style="top: 0; right: 0; width: 12px; height: 12px; cursor: nesw-resize;"></div>
+    <div class="logs-resize-handle" data-resize="sw" style="bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize;"></div>
+    <div class="logs-resize-handle" data-resize="se" title="Drag to resize" style="bottom: 0; right: 0; width: 16px; height: 16px; cursor: nwse-resize; display: flex; align-items: flex-end; justify-content: flex-end; padding: 3px; color: rgba(148, 163, 184, 0.55);">
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="9" y1="3" x2="3" y2="9"></line><line x1="9" y1="7" x2="7" y2="9"></line></svg>
+    </div>
+
+    <!-- Draggable Header with Laconic Segmented Tab Switcher -->
+    <div id="logsModalHeader" style="flex-shrink: 0; cursor: move; user-select: none; font-size: 13px; font-weight: 700; color: var(--primary); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 8px; gap: 8px;">
+      <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+        <span>Logs</span>
+        <div style="display: inline-flex; background: rgba(2, 6, 23, 0.75); border: 1px solid var(--border-color); border-radius: 6px; padding: 2px; gap: 2px;">
+          <button id="tabBtnLogsFiles" onclick="switchLogsTab('files')" style="border: none; border-radius: 4px; padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer; background: rgba(56, 189, 248, 0.2); color: #38bdf8; transition: all 0.15s ease;">Files</button>
+          <button id="tabBtnLogsLive" onclick="switchLogsTab('live')" style="border: none; border-radius: 4px; padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer; background: transparent; color: #94a3b8; display: inline-flex; align-items: center; gap: 5px; transition: all 0.15s ease;">
+            <span id="liveLogDot" style="width: 6px; height: 6px; border-radius: 50%; background: #64748b;"></span>
+            <span>Live</span>
+          </button>
+        </div>
+        <span id="logsStorageBadge" class="logs-mono" style="font-size: 10px; font-weight: 500; color: #64748b; white-space: nowrap;"></span>
+        <span id="logsLiveClockBadge" class="logs-mono" style="display: none; font-size: 10.5px; font-weight: 500; color: #94a3b8; white-space: nowrap;"></span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
+        <button class="icon-btn" id="btnRefreshLogs" onclick="requestLogsList()" title="Refresh" style="width: 22px; height: 22px; color: #94a3b8;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+        </button>
+        <button class="icon-btn" id="btnMaximizeLogs" onclick="toggleMaximizeLogsModal()" title="Maximize" style="width: 22px; height: 22px; color: #94a3b8;">
+          <svg id="iconMaximizeLogs" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+        </button>
+        <button class="icon-btn" onclick="closeLogsModal()" title="Close" style="width: 22px; height: 22px; color: #94a3b8;">✕</button>
+      </div>
+    </div>
+
+    <!-- TAB 1: Saved Session Files -->
+    <div id="logsFilesTabPane" style="display: flex; flex-direction: column; flex: 1; min-height: 0;">
+      <!-- Download Progress Indicator (Hidden when idle) -->
+      <div id="logsProgressWrap" class="logs-mono" style="display: none; flex-shrink: 0; background: rgba(2, 6, 23, 0.6); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; padding: 7px 10px; margin-bottom: 10px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: #cbd5e1; margin-bottom: 5px;">
+          <span id="logsProgressLabel">Downloading...</span>
+          <span id="logsProgressPct" style="color: var(--primary);">0%</span>
+        </div>
+        <div style="width: 100%; height: 3px; background: rgba(255, 255, 255, 0.08); border-radius: 2px; overflow: hidden;">
+          <div id="logsProgressBar" style="width: 0%; height: 100%; background: var(--primary); transition: width 0.12s linear;"></div>
+        </div>
+      </div>
+
+      <!-- Scrollable Log Files List -->
+      <div id="logsListContainer" style="flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;">
+        <div style="font-size: 11px; color: #64748b; text-align: center; padding: 20px 8px;">Connect ESP32 via USB or Bluetooth to view logs.</div>
+      </div>
+
+      <!-- Files Footer -->
+      <div style="flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-color);">
+        <button class="btn btn-secondary" id="btnClearAllLogs" onclick="clearAllLogsFromEsp32()" style="font-size: 11px; padding: 6px 12px; color: #f87171; border-color: rgba(248, 113, 113, 0.25);">Clear All</button>
+        <button class="btn btn-secondary" onclick="closeLogsModal()" style="font-size: 11px; padding: 6px 14px; margin-left: auto;">Close</button>
+      </div>
+    </div>
+
+    <!-- TAB 2: Online Live Console -->
+    <div id="logsLiveTabPane" style="display: none; flex-direction: column; flex: 1; min-height: 0;">
+      <div id="liveLogConsole" style="flex: 1; min-height: 0; background: rgba(2, 6, 23, 0.85); border: 1px solid var(--border-color); border-radius: 8px; padding: 8px 10px; overflow-y: auto; overflow-x: auto; font-size: 11.5px; line-height: 1.5; color: #e2e8f0; white-space: pre; word-break: normal;"></div>
+
+      <!-- Live Footer -->
+      <div style="flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-color); flex-wrap: wrap;">
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <button class="btn btn-secondary" id="btnTogglePauseLive" onclick="togglePauseLiveLog()" style="font-size: 11px; padding: 5px 10px;">Pause</button>
+          <button class="btn btn-secondary" id="btnToggleWrapLive" onclick="toggleWrapLiveLog()" style="font-size: 11px; padding: 5px 10px;" title="Toggle line wrap">Wrap</button>
+          <button class="btn btn-secondary" id="btnLiveDumpStatus" onclick="requestLiveStatusDump()" style="font-size: 11px; padding: 5px 10px;" title="Run DUMP diagnostic">Dump</button>
+          <button class="btn btn-secondary" onclick="clearLiveLogConsole()" style="font-size: 11px; padding: 5px 10px;">Clear</button>
+          <button class="btn btn-secondary" onclick="copyLiveLogConsole()" style="font-size: 11px; padding: 5px 10px;">Copy</button>
+        </div>
+        <button class="btn btn-secondary" onclick="closeLogsModal()" style="font-size: 11px; padding: 5px 14px; margin-left: auto;">Close</button>
+      </div>
+    </div>
+  </div>
+  <div id="logsModalBackdrop" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); z-index: 100001;" onclick="closeLogsModal()"></div>
 
   <script>
     // --- Toast Notifications (Positioned under Top Toolbar Buttons, Auto-disappearing) ---
@@ -3792,19 +3921,21 @@
       try {
         while (window.esp32SerialPort && window.esp32SerialPort.readable && activeConnectionType === 'usb') {
           window.esp32SerialReader = window.esp32SerialPort.readable.getReader();
+          const usbDecoder = new TextDecoder('utf-8');
           try {
             while (activeConnectionType === 'usb') {
               const { value, done } = await window.esp32SerialReader.read();
               if (done) break;
-              const chunkStr = new TextDecoder().decode(value);
+              const chunkStr = usbDecoder.decode(value, { stream: true });
               usbReadBuffer += chunkStr;
 
               if (usbReadBuffer.includes('\n')) {
                 const lines = usbReadBuffer.split('\n');
                 for (let i = 0; i < lines.length - 1; i++) {
-                  const line = lines[i].trim();
+                  const rawLine = lines[i].replace(/\r+$/, '');
+                  const line = rawLine.trim();
                   if (line.length > 0) {
-                    handleEsp32IncomingLine(line, 'USB');
+                    handleEsp32IncomingLine(line, 'USB', rawLine);
                   }
                 }
                 usbReadBuffer = lines[lines.length - 1];
@@ -3826,8 +3957,38 @@
       }
     }
 
-    function handleEsp32IncomingLine(line, source) {
-      console.log(`[${source} INCOMING LOG] Line:`, line);
+    function handleEsp32IncomingLine(line, source, rawLine = line) {
+      if (!line.startsWith('LOG_DATA ') && !line.startsWith('LIVE ') && line !== 'PONG' && line !== 'OK_SYNC_TIME') {
+        console.log(rawLine.replace(/^\[(\d{2}:\d{2}:\d{2}\.\d{3})\]\s/, '$1 '));
+      }
+
+      if (line.startsWith('LIVE ')) {
+        appendLiveLogLine(rawLine.substring(rawLine.indexOf('LIVE ') + 5), true);
+        return;
+      } else if (line === 'OK_SYNC_TIME') {
+        esp32ClockSynced = true;
+        return;
+      } else if (line.startsWith('OK_LIVE_LOG')) {
+        return;
+      } else if (line.startsWith('LOGS_LIST ')) {
+        handleIncomingLogsList(line.substring(10).trim());
+        return;
+      } else if (line.startsWith('LOG_BEGIN ')) {
+        handleIncomingLogBegin(line.substring(10).trim());
+        return;
+      } else if (line.startsWith('LOG_DATA ')) {
+        handleIncomingLogData(line.substring(9).trim());
+        return;
+      } else if (line.startsWith('LOG_END ')) {
+        handleIncomingLogEnd(line.substring(8).trim());
+        return;
+      } else if (line.startsWith('LOG_ERROR ')) {
+        abortLogDownload(line.substring(10).trim(), true);
+        return;
+      } else if (line.startsWith('OK_DELETE_LOG ') || line.startsWith('OK_CLEAR_LOGS')) {
+        requestLogsList();
+        return;
+      }
 
       if (line.startsWith('CONFIG ')) {
         const payload = line.substring(7).trim();
@@ -3902,6 +4063,8 @@
           localStorage.removeItem('esp32_ble_password');
           showToast('Incorrect ESP32 access password! Disconnected.', 'error', 3500);
         }
+      } else if (source === 'USB') {
+        appendLiveLogLine(rawLine, false);
       }
     }
 
@@ -4041,6 +4204,738 @@
       showToast('Settings saved!', 'success', 2500);
     }
 
+    // --- ESP32 Session Logs Modal & Live Log Engine (USB Web Serial + Web BLE) ---
+    let esp32LogsList = [];
+    let esp32CurrentLogName = '';
+    let activeLogsTab = 'files'; // 'files' or 'live'
+    let liveLogEntries = [];
+    const MAX_LIVE_LOG_LINES = 600;
+    let liveLogPaused = false;
+    let liveLogWrap = (localStorage.getItem('esp32_live_log_wrap') === '1');
+    let bleLiveStreamActive = false;
+    let esp32ClockSynced = false;
+    let liveClockTimer = null;
+
+    let logDownloadState = {
+      active: false,
+      filename: '',
+      totalBytes: 0,
+      receivedBytes: 0,
+      chunks: [],
+      watchdogTimer: null
+    };
+
+    function formatLocalTimeOnly(includeMs = true) {
+      const d = new Date();
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      if (!includeMs) return `${hh}:${mm}:${ss}`;
+      const ms = String(d.getMilliseconds()).padStart(3, '0');
+      return `${hh}:${mm}:${ss}.${ms}`;
+    }
+
+    async function syncEsp32RealTime() {
+      if (activeConnectionType === 'none') return;
+      const now = new Date();
+      const msOfDay = now.getHours() * 3600000 + now.getMinutes() * 60000 + now.getSeconds() * 1000 + now.getMilliseconds();
+      await sendESP32Command(`SYNC_TIME ${msOfDay}\n`);
+    }
+
+    function updateLiveClockBadge() {
+      const badge = document.getElementById('logsLiveClockBadge');
+      if (badge && activeLogsTab === 'live') {
+        badge.textContent = formatLocalTimeOnly(false);
+      }
+    }
+
+    function startLiveClockTicker() {
+      stopLiveClockTicker();
+      updateLiveClockBadge();
+      liveClockTimer = setInterval(updateLiveClockBadge, 1000);
+    }
+
+    function stopLiveClockTicker() {
+      if (liveClockTimer) {
+        clearInterval(liveClockTimer);
+        liveClockTimer = null;
+      }
+    }
+
+    function isInternalWebPlumbingLog(text) {
+      return /\b(UART|BLE) RX CMD\]:\s*(SYNC_TIME|LIVE_LOG|GET_LOGS_LIST|GET_LOG_FILE|PING)\b/.test(text);
+    }
+
+    function escapeHtmlText(str) {
+      return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function formatLiveLineHtml(lineStr) {
+      const escaped = escapeHtmlText(lineStr);
+      let bodyColor = '#e2e8f0';
+      if (/ERROR|PANIC|FAIL|failed/i.test(lineStr)) {
+        bodyColor = '#f87171';
+      } else if (/WARN|Rejected/i.test(lineStr)) {
+        bodyColor = '#fbbf24';
+      } else if (/\[PC SWITCH\]|\[MONITOR SWITCH\]|Boundless|Multi-PC/.test(lineStr)) {
+        bodyColor = '#38bdf8';
+      } else if (/Connected!|FULLY CONNECTED|secured!/.test(lineStr)) {
+        bodyColor = '#34d399';
+      }
+
+      const tsMatch = escaped.match(/^(\d{2}:\d{2}:\d{2}\.\d{3}\s+)(.*)$/);
+      if (tsMatch) {
+        return `<span style="color:#64748b;">${tsMatch[1]}</span><span style="color:${bodyColor};">${tsMatch[2]}</span>`;
+      }
+      return `<span style="color:${bodyColor};">${escaped}</span>`;
+    }
+
+    function appendLiveLogLine(rawText, fromBleStream = false) {
+      if (!rawText) return;
+      let clean = String(rawText).replace(/\r+$/, '').replace(/^\[(\d{2}:\d{2}:\d{2}\.\d{3})\]\s/, '$1 ');
+      if (!clean.trim() || isInternalWebPlumbingLog(clean)) return;
+
+      // Ensure real HH:MM:SS.mmm timestamp (no brackets, no date) on live lines
+      if (!clean.startsWith('=== ')) {
+        if (/^\d{2}:\d{2}:\d{2}\.\d{3}\s/.test(clean)) {
+          if (!esp32ClockSynced && !fromBleStream) {
+            clean = clean.replace(/^\d{2}:\d{2}:\d{2}\.\d{3}/, formatLocalTimeOnly(true));
+          }
+        } else {
+          clean = `${formatLocalTimeOnly(true)} ${clean}`;
+        }
+      }
+
+      liveLogEntries.push(clean);
+      if (liveLogEntries.length > MAX_LIVE_LOG_LINES) {
+        liveLogEntries.shift();
+      }
+
+      if (liveLogPaused) return;
+      const modal = document.getElementById('logsModal');
+      if (!modal || modal.style.display === 'none' || activeLogsTab !== 'live') return;
+
+      const box = document.getElementById('liveLogConsole');
+      if (!box) return;
+
+      const wasAtBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 36;
+      if (liveLogEntries.length === 1 || box.dataset.emptyState === '1') {
+        box.dataset.emptyState = '0';
+        box.innerHTML = '';
+      }
+
+      const row = document.createElement('div');
+      row.innerHTML = formatLiveLineHtml(clean);
+      box.appendChild(row);
+      while (box.childNodes.length > MAX_LIVE_LOG_LINES) {
+        box.removeChild(box.firstChild);
+      }
+      if (wasAtBottom) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    function applyLiveLogWrapStyle() {
+      const box = document.getElementById('liveLogConsole');
+      const wrapBtn = document.getElementById('btnToggleWrapLive');
+      if (box) {
+        box.style.whiteSpace = liveLogWrap ? 'pre-wrap' : 'pre';
+        box.style.wordBreak  = liveLogWrap ? 'break-word' : 'normal';
+        box.style.overflowX  = liveLogWrap ? 'hidden' : 'auto';
+      }
+      if (wrapBtn) {
+        wrapBtn.style.color       = liveLogWrap ? '#38bdf8' : '';
+        wrapBtn.style.borderColor = liveLogWrap ? 'rgba(56, 189, 248, 0.5)' : '';
+        wrapBtn.style.background  = liveLogWrap ? 'rgba(56, 189, 248, 0.14)' : '';
+      }
+    }
+
+    function toggleWrapLiveLog() {
+      liveLogWrap = !liveLogWrap;
+      localStorage.setItem('esp32_live_log_wrap', liveLogWrap ? '1' : '0');
+      applyLiveLogWrapStyle();
+    }
+
+    function renderLiveLogConsole() {
+      applyLiveLogWrapStyle();
+      const box = document.getElementById('liveLogConsole');
+      const dumpBtn = document.getElementById('btnLiveDumpStatus');
+      const dot = document.getElementById('liveLogDot');
+      const isConn = (activeConnectionType !== 'none');
+
+      if (dumpBtn) {
+        dumpBtn.disabled = !isConn;
+        dumpBtn.style.opacity = isConn ? '1.0' : '0.4';
+        dumpBtn.style.cursor = isConn ? 'pointer' : 'not-allowed';
+      }
+      if (dot) {
+        const streaming = isConn && !liveLogPaused;
+        dot.style.background = streaming ? '#34d399' : (liveLogPaused ? '#fbbf24' : '#64748b');
+        dot.style.boxShadow = streaming ? '0 0 6px #34d399' : 'none';
+      }
+      if (!box) return;
+
+      if (!isConn && liveLogEntries.length === 0) {
+        box.dataset.emptyState = '1';
+        box.innerHTML = '<div style="font-size: 11px; color: #64748b; text-align: center; padding: 24px 8px; font-family: Outfit, sans-serif;">Connect ESP32 via USB or Bluetooth to stream live logs.</div>';
+        return;
+      }
+
+      if (liveLogEntries.length === 0) {
+        box.dataset.emptyState = '1';
+        box.innerHTML = '<div style="font-size: 11px; color: #64748b; text-align: center; padding: 24px 8px; font-family: Outfit, sans-serif;">Waiting for events...</div>';
+        return;
+      }
+
+      box.dataset.emptyState = '0';
+      box.innerHTML = liveLogEntries.map(ln => `<div>${formatLiveLineHtml(ln)}</div>`).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function setBleLiveSubscription(enable) {
+      if (enable) {
+        if (activeConnectionType === 'bluetooth' && !bleLiveStreamActive) {
+          bleLiveStreamActive = true;
+          await sendESP32Command('LIVE_LOG ON\n');
+        }
+      } else {
+        if (bleLiveStreamActive) {
+          bleLiveStreamActive = false;
+          if (activeConnectionType === 'bluetooth') {
+            await sendESP32Command('LIVE_LOG OFF\n');
+          }
+        }
+      }
+    }
+
+    // Draggable, Resizable & Maximizable geometry state for Logs modal
+    const logsWindowGeom = {
+      positioned: false,
+      maximized: false,
+      left: 0,
+      top: 0,
+      files: { w: 420, h: 360 },
+      live:  { w: 720, h: 460 }
+    };
+
+    function updateMaximizeLogsIcon() {
+      const btn = document.getElementById('btnMaximizeLogs');
+      const icon = document.getElementById('iconMaximizeLogs');
+      const header = document.getElementById('logsModalHeader');
+      const handles = document.querySelectorAll('#logsModal .logs-resize-handle');
+      const isMax = logsWindowGeom.maximized;
+
+      if (btn) btn.title = isMax ? 'Restore' : 'Maximize';
+      if (header) header.style.cursor = isMax ? 'default' : 'move';
+      handles.forEach(h => { h.style.display = isMax ? 'none' : (h.dataset.resize === 'se' ? 'flex' : 'block'); });
+
+      if (icon) {
+        icon.innerHTML = isMax
+          ? '<polyline points="4 14 10 14 10 20"></polyline><polyline points="20 10 14 10 14 4"></polyline><line x1="14" y1="10" x2="21" y2="3"></line><line x1="3" y1="21" x2="10" y2="14"></line>'
+          : '<polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line>';
+      }
+    }
+
+    function toggleMaximizeLogsModal() {
+      logsWindowGeom.maximized = !logsWindowGeom.maximized;
+      applyLogsModalGeometry(activeLogsTab);
+    }
+
+    function applyLogsModalGeometry(tab) {
+      const modal = document.getElementById('logsModal');
+      if (!modal) return;
+
+      updateMaximizeLogsIcon();
+
+      if (logsWindowGeom.maximized) {
+        modal.style.left = '0px';
+        modal.style.top = '0px';
+        modal.style.width = '100vw';
+        modal.style.height = '100vh';
+        modal.style.maxWidth = '100vw';
+        modal.style.maxHeight = '100vh';
+        modal.style.borderRadius = '0px';
+        return;
+      }
+
+      modal.style.maxWidth = 'calc(100vw - 16px)';
+      modal.style.maxHeight = 'calc(100vh - 16px)';
+      modal.style.borderRadius = '12px';
+
+      const size = (tab === 'live') ? logsWindowGeom.live : logsWindowGeom.files;
+      const maxW = Math.max(360, window.innerWidth - 16);
+      const maxH = Math.max(230, window.innerHeight - 16);
+      const w = Math.min(Math.max(360, size.w), maxW);
+      const h = Math.min(Math.max(230, size.h), maxH);
+
+      if (!logsWindowGeom.positioned) {
+        logsWindowGeom.left = Math.max(8, Math.round((window.innerWidth - w) / 2));
+        logsWindowGeom.top  = Math.max(8, Math.round((window.innerHeight - h) / 2));
+        logsWindowGeom.positioned = true;
+      } else {
+        logsWindowGeom.left = Math.min(Math.max(8, logsWindowGeom.left), Math.max(8, window.innerWidth - w - 8));
+        logsWindowGeom.top  = Math.min(Math.max(8, logsWindowGeom.top),  Math.max(8, window.innerHeight - h - 8));
+      }
+
+      modal.style.width  = `${w}px`;
+      modal.style.height = `${h}px`;
+      modal.style.left   = `${logsWindowGeom.left}px`;
+      modal.style.top    = `${logsWindowGeom.top}px`;
+    }
+
+    (function initLogsModalDragAndResize() {
+      let dragState = null;
+
+      document.addEventListener('dblclick', (e) => {
+        const header = e.target.closest('#logsModalHeader');
+        if (header && !e.target.closest('button')) {
+          toggleMaximizeLogsModal();
+        }
+      });
+
+      document.addEventListener('mousedown', (e) => {
+        const modal = document.getElementById('logsModal');
+        if (!modal || modal.style.display === 'none' || logsWindowGeom.maximized) return;
+
+        const resizeHandle = e.target.closest('.logs-resize-handle');
+        if (resizeHandle && modal.contains(resizeHandle)) {
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = modal.getBoundingClientRect();
+          dragState = {
+            mode: 'resize',
+            dir: resizeHandle.dataset.resize || 'se',
+            startX: e.clientX,
+            startY: e.clientY,
+            startLeft: rect.left,
+            startTop: rect.top,
+            startW: rect.width,
+            startH: rect.height
+          };
+          return;
+        }
+
+        const header = e.target.closest('#logsModalHeader');
+        if (header && !e.target.closest('button')) {
+          e.preventDefault();
+          const rect = modal.getBoundingClientRect();
+          dragState = {
+            mode: 'move',
+            startX: e.clientX,
+            startY: e.clientY,
+            startLeft: rect.left,
+            startTop: rect.top,
+            startW: rect.width,
+            startH: rect.height
+          };
+        }
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!dragState) return;
+        const modal = document.getElementById('logsModal');
+        if (!modal) return;
+
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        const minW = 360;
+        const minH = 230;
+
+        if (dragState.mode === 'move') {
+          const maxLeft = Math.max(8, window.innerWidth - 80);
+          const maxTop  = Math.max(8, window.innerHeight - 44);
+          logsWindowGeom.left = Math.min(Math.max(0, Math.round(dragState.startLeft + dx)), maxLeft);
+          logsWindowGeom.top  = Math.min(Math.max(0, Math.round(dragState.startTop + dy)), maxTop);
+          logsWindowGeom.positioned = true;
+          modal.style.left = `${logsWindowGeom.left}px`;
+          modal.style.top  = `${logsWindowGeom.top}px`;
+        } else if (dragState.mode === 'resize') {
+          let newLeft = dragState.startLeft;
+          let newTop  = dragState.startTop;
+          let newW    = dragState.startW;
+          let newH    = dragState.startH;
+          const dir   = dragState.dir;
+
+          if (dir.includes('e')) {
+            newW = Math.min(window.innerWidth - newLeft - 4, Math.max(minW, dragState.startW + dx));
+          }
+          if (dir.includes('s')) {
+            newH = Math.min(window.innerHeight - newTop - 4, Math.max(minH, dragState.startH + dy));
+          }
+          if (dir.includes('w')) {
+            const proposedW = Math.max(minW, dragState.startW - dx);
+            const proposedLeft = dragState.startLeft + (dragState.startW - proposedW);
+            if (proposedLeft >= 4) {
+              newW = proposedW;
+              newLeft = proposedLeft;
+            }
+          }
+          if (dir.includes('n')) {
+            const proposedH = Math.max(minH, dragState.startH - dy);
+            const proposedTop = dragState.startTop + (dragState.startH - proposedH);
+            if (proposedTop >= 4) {
+              newH = proposedH;
+              newTop = proposedTop;
+            }
+          }
+
+          logsWindowGeom.left = Math.round(newLeft);
+          logsWindowGeom.top  = Math.round(newTop);
+          logsWindowGeom.positioned = true;
+          const slot = (activeLogsTab === 'live') ? logsWindowGeom.live : logsWindowGeom.files;
+          slot.w = Math.round(newW);
+          slot.h = Math.round(newH);
+
+          modal.style.left   = `${logsWindowGeom.left}px`;
+          modal.style.top    = `${logsWindowGeom.top}px`;
+          modal.style.width  = `${slot.w}px`;
+          modal.style.height = `${slot.h}px`;
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        dragState = null;
+      });
+
+      window.addEventListener('resize', () => {
+        const modal = document.getElementById('logsModal');
+        if (modal && modal.style.display !== 'none') {
+          applyLogsModalGeometry(activeLogsTab);
+        }
+      });
+    })();
+
+    async function switchLogsTab(tab) {
+      activeLogsTab = (tab === 'live') ? 'live' : 'files';
+      const filesPane = document.getElementById('logsFilesTabPane');
+      const livePane = document.getElementById('logsLiveTabPane');
+      const btnFiles = document.getElementById('tabBtnLogsFiles');
+      const btnLive = document.getElementById('tabBtnLogsLive');
+      const storageBadge = document.getElementById('logsStorageBadge');
+      const clockBadge = document.getElementById('logsLiveClockBadge');
+      const refreshBtn = document.getElementById('btnRefreshLogs');
+
+      const isLive = (activeLogsTab === 'live');
+      applyLogsModalGeometry(activeLogsTab);
+      if (filesPane) filesPane.style.display = isLive ? 'none' : 'flex';
+      if (livePane) livePane.style.display = isLive ? 'flex' : 'none';
+      if (storageBadge) storageBadge.style.display = isLive ? 'none' : 'inline';
+      if (clockBadge) clockBadge.style.display = isLive ? 'inline' : 'none';
+      if (refreshBtn) refreshBtn.style.display = isLive ? 'none' : 'inline-flex';
+
+      if (btnFiles) {
+        btnFiles.style.background = isLive ? 'transparent' : 'rgba(56, 189, 248, 0.2)';
+        btnFiles.style.color = isLive ? '#94a3b8' : '#38bdf8';
+      }
+      if (btnLive) {
+        btnLive.style.background = isLive ? 'rgba(56, 189, 248, 0.2)' : 'transparent';
+        btnLive.style.color = isLive ? '#38bdf8' : '#94a3b8';
+      }
+
+      if (isLive) {
+        startLiveClockTicker();
+        renderLiveLogConsole();
+        if (activeConnectionType === 'bluetooth') {
+          liveLogEntries = [];
+          renderLiveLogConsole();
+          await setBleLiveSubscription(true);
+        } else if (activeConnectionType === 'usb' && liveLogEntries.length === 0) {
+          await sendESP32Command('LIVE_LOG ON\n');
+        }
+      } else {
+        stopLiveClockTicker();
+        await setBleLiveSubscription(false);
+        if (activeConnectionType !== 'none') {
+          requestLogsList();
+        } else {
+          renderLogsListModal();
+        }
+      }
+    }
+
+    function togglePauseLiveLog() {
+      liveLogPaused = !liveLogPaused;
+      const btn = document.getElementById('btnTogglePauseLive');
+      if (btn) {
+        btn.textContent = liveLogPaused ? 'Resume' : 'Pause';
+        btn.style.color = liveLogPaused ? '#fbbf24' : '';
+      }
+      renderLiveLogConsole();
+    }
+
+    function clearLiveLogConsole() {
+      liveLogEntries = [];
+      renderLiveLogConsole();
+    }
+
+    async function copyLiveLogConsole() {
+      if (liveLogEntries.length === 0) return;
+      try {
+        await navigator.clipboard.writeText(liveLogEntries.join('\n'));
+        showToast('Live log copied to clipboard', 'success', 2000);
+      } catch (e) {
+        showToast('Clipboard copy failed', 'error', 2500);
+      }
+    }
+
+    async function requestLiveStatusDump() {
+      if (activeConnectionType === 'none') return;
+      await sendESP32Command('DUMP_FLASH\n');
+    }
+
+    function formatLogBytes(bytes) {
+      const b = Number(bytes) || 0;
+      if (b < 1024) return b + ' B';
+      return (b / 1024).toFixed(1) + ' KB';
+    }
+
+    function openLogsModal() {
+      const modal = document.getElementById('logsModal');
+      if (modal) modal.style.display = 'flex';
+      switchLogsTab(activeLogsTab);
+    }
+
+    function closeLogsModal() {
+      stopLiveClockTicker();
+      setBleLiveSubscription(false);
+      const modal = document.getElementById('logsModal');
+      const backdrop = document.getElementById('logsModalBackdrop');
+      if (modal) modal.style.display = 'none';
+      if (backdrop) backdrop.style.display = 'none';
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const logsModal = document.getElementById('logsModal');
+        if (logsModal && logsModal.style.display !== 'none') {
+          closeLogsModal();
+        }
+        const settingsModal = document.getElementById('settingsModal');
+        if (settingsModal && settingsModal.style.display === 'block') {
+          closeSettingsModal();
+        }
+      }
+    });
+
+    async function requestLogsList() {
+      const listEl = document.getElementById('logsListContainer');
+      const badgeEl = document.getElementById('logsStorageBadge');
+      if (activeConnectionType === 'none') {
+        if (badgeEl) badgeEl.textContent = '';
+        renderLogsListModal();
+        return;
+      }
+      if (logDownloadState.active) return;
+      if (listEl && esp32LogsList.length === 0) {
+        listEl.innerHTML = '<div style="font-size: 11px; color: #94a3b8; text-align: center; padding: 20px 8px;">Loading logs...</div>';
+      }
+      await sendESP32Command('GET_LOGS_LIST\n');
+    }
+
+    function handleIncomingLogsList(jsonStr) {
+      try {
+        const doc = JSON.parse(jsonStr);
+        esp32CurrentLogName = doc.current || '';
+        esp32LogsList = Array.isArray(doc.files) ? doc.files : [];
+        const badgeEl = document.getElementById('logsStorageBadge');
+        if (badgeEl && doc.totalKb) {
+          badgeEl.textContent = `${doc.usedKb || 0} / ${doc.totalKb} KB`;
+        }
+        renderLogsListModal();
+      } catch (e) {
+        console.warn('[LOGS] Failed to parse LOGS_LIST JSON:', e);
+      }
+    }
+
+    function renderLogsListModal() {
+      const listEl = document.getElementById('logsListContainer');
+      const clearBtn = document.getElementById('btnClearAllLogs');
+      const refreshBtn = document.getElementById('btnRefreshLogs');
+      if (!listEl) return;
+
+      const isConn = (activeConnectionType !== 'none');
+      if (clearBtn) {
+        clearBtn.disabled = (!isConn || logDownloadState.active || esp32LogsList.length === 0);
+        clearBtn.style.opacity = clearBtn.disabled ? '0.4' : '1.0';
+        clearBtn.style.cursor = clearBtn.disabled ? 'not-allowed' : 'pointer';
+      }
+      if (refreshBtn) {
+        refreshBtn.disabled = (!isConn || logDownloadState.active);
+        refreshBtn.style.opacity = refreshBtn.disabled ? '0.4' : '1.0';
+      }
+
+      if (!isConn) {
+        listEl.innerHTML = '<div style="font-size: 11px; color: #64748b; text-align: center; padding: 20px 8px;">Connect ESP32 via USB or Bluetooth to view logs.</div>';
+        return;
+      }
+
+      if (esp32LogsList.length === 0) {
+        listEl.innerHTML = '<div style="font-size: 11px; color: #64748b; text-align: center; padding: 20px 8px;">No session logs found.</div>';
+        return;
+      }
+
+      const busyAttr = logDownloadState.active ? 'disabled style="width: 26px; height: 26px; opacity: 0.4; cursor: not-allowed;"' : 'style="width: 26px; height: 26px;"';
+
+      listEl.innerHTML = esp32LogsList.map((f, idx) => {
+        const safeName = String(f.name || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+        const isCurrent = (safeName === esp32CurrentLogName);
+        const isPrev = (!isCurrent && idx === 1);
+        const tagHtml = isCurrent
+          ? '<span style="font-size: 9px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 4px; padding: 1px 5px;">Active</span>'
+          : (isPrev ? '<span style="font-size: 9px; font-weight: 600; color: #94a3b8; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 1px 5px;">Prev</span>' : '');
+
+        return `
+          <div style="background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border-color); border-radius: 8px; padding: 7px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+              <span class="logs-mono" style="font-size: 11.5px; font-weight: 600; color: #f8fafc;">${safeName}</span>
+              ${tagHtml}
+              <span class="logs-mono" style="font-size: 10px; color: #64748b;">${formatLogBytes(f.size)}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
+              <button class="icon-btn" onclick="downloadLogFromEsp32('${safeName}')" title="Download ${safeName}" ${busyAttr}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+              </button>
+              <button class="icon-btn icon-btn-danger" onclick="deleteLogFromEsp32('${safeName}')" title="Delete ${safeName}" ${busyAttr}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+              </button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function updateLogProgressUI(show, labelText = '', pct = 0) {
+      const wrap = document.getElementById('logsProgressWrap');
+      const lbl = document.getElementById('logsProgressLabel');
+      const pctEl = document.getElementById('logsProgressPct');
+      const bar = document.getElementById('logsProgressBar');
+      if (wrap) wrap.style.display = show ? 'block' : 'none';
+      if (lbl && labelText) lbl.textContent = labelText;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (bar) bar.style.width = `${pct}%`;
+    }
+
+    function refreshLogDownloadWatchdog() {
+      if (logDownloadState.watchdogTimer) {
+        clearTimeout(logDownloadState.watchdogTimer);
+      }
+      logDownloadState.watchdogTimer = setTimeout(() => {
+        if (logDownloadState.active) {
+          abortLogDownload('Download timed out', true);
+        }
+      }, 10000);
+    }
+
+    function abortLogDownload(reason, notifyUser = false) {
+      if (logDownloadState.watchdogTimer) {
+        clearTimeout(logDownloadState.watchdogTimer);
+        logDownloadState.watchdogTimer = null;
+      }
+      const wasActive = logDownloadState.active;
+      logDownloadState.active = false;
+      logDownloadState.chunks = [];
+      updateLogProgressUI(false);
+      renderLogsListModal();
+      if (wasActive && notifyUser && reason) {
+        showToast(`Log error: ${reason}`, 'error', 3500);
+      }
+    }
+
+    async function downloadLogFromEsp32(filename) {
+      if (activeConnectionType === 'none' || logDownloadState.active || !filename) return;
+      logDownloadState.active = true;
+      logDownloadState.filename = filename;
+      logDownloadState.totalBytes = 0;
+      logDownloadState.receivedBytes = 0;
+      logDownloadState.chunks = [];
+
+      updateLogProgressUI(true, `Downloading ${filename}...`, 0);
+      renderLogsListModal();
+      refreshLogDownloadWatchdog();
+      await sendESP32Command(`GET_LOG_FILE ${filename}\n`);
+    }
+
+    function handleIncomingLogBegin(payload) {
+      const parts = payload.split(/\s+/);
+      const fname = parts[0] || logDownloadState.filename || 'log.txt';
+      const total = parseInt(parts[1] || '0', 10) || 0;
+      logDownloadState.active = true;
+      logDownloadState.filename = fname;
+      logDownloadState.totalBytes = total;
+      logDownloadState.receivedBytes = 0;
+      logDownloadState.chunks = [];
+      refreshLogDownloadWatchdog();
+      updateLogProgressUI(true, `Downloading ${fname}...`, total === 0 ? 100 : 0);
+    }
+
+    function handleIncomingLogData(b64Str) {
+      if (!logDownloadState.active || !b64Str) return;
+      try {
+        const bin = atob(b64Str);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        logDownloadState.chunks.push(bytes);
+        logDownloadState.receivedBytes += bytes.length;
+        refreshLogDownloadWatchdog();
+
+        const pct = logDownloadState.totalBytes > 0
+          ? Math.min(100, Math.round((logDownloadState.receivedBytes * 100) / logDownloadState.totalBytes))
+          : 50;
+        updateLogProgressUI(true, `Downloading ${logDownloadState.filename}...`, pct);
+      } catch (e) {
+        console.warn('[LOGS] Base64 decode error:', e);
+      }
+    }
+
+    function handleIncomingLogEnd(fnameArg) {
+      if (!logDownloadState.active) return;
+      if (logDownloadState.watchdogTimer) {
+        clearTimeout(logDownloadState.watchdogTimer);
+        logDownloadState.watchdogTimer = null;
+      }
+
+      const finalName = fnameArg || logDownloadState.filename || 'log.txt';
+      const combined = new Uint8Array(logDownloadState.receivedBytes);
+      let offset = 0;
+      for (const ch of logDownloadState.chunks) {
+        combined.set(ch, offset);
+        offset += ch.length;
+      }
+
+      logDownloadState.active = false;
+      logDownloadState.chunks = [];
+      updateLogProgressUI(false);
+      renderLogsListModal();
+
+      const blob = new Blob([combined], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = finalName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      showToast(`Saved ${finalName} (${formatLogBytes(combined.length)})`, 'success', 2500);
+    }
+
+    async function deleteLogFromEsp32(filename) {
+      if (activeConnectionType === 'none' || logDownloadState.active || !filename) return;
+      await sendESP32Command(`DELETE_LOG_FILE ${filename}\n`);
+    }
+
+    async function clearAllLogsFromEsp32() {
+      if (activeConnectionType === 'none' || logDownloadState.active || esp32LogsList.length === 0) return;
+      if (!confirm('Delete all session logs from ESP32 Flash?')) return;
+      await sendESP32Command('CLEAR_LOGS\n');
+      showToast('All session logs cleared.', 'info', 2500);
+    }
+
     async function calculateSha256(str) {
       const buffer = new TextEncoder().encode(str);
       const hashBuffer = await window.crypto.subtle.digest('SHA-256', buffer);
@@ -4049,12 +4944,13 @@
     }
 
     let bleNotifyBuffer = '';
+    const bleUtf8Decoder = new TextDecoder('utf-8');
 
     function handleBleNotification(e) {
-      const chunkStr = new TextDecoder('utf-8').decode(e.target.value);
+      const chunkStr = bleUtf8Decoder.decode(e.target.value, { stream: true });
       
       // If a new response header arrives over BLE while buffer holds un-terminated old data, flush the stale buffer!
-      if (bleNotifyBuffer.length > 0 && (chunkStr.startsWith('CONFIG ') || chunkStr.startsWith('MICE ') || chunkStr.startsWith('OK_') || chunkStr.startsWith('TARGET_'))) {
+      if (!logDownloadState.active && !bleLiveStreamActive && bleNotifyBuffer.length > 0 && (chunkStr.startsWith('CONFIG ') || chunkStr.startsWith('MICE ') || chunkStr.startsWith('OK_') || chunkStr.startsWith('TARGET_'))) {
         console.warn('[BLE NOTIFY FLUSH] Flushed un-terminated stale buffer:', bleNotifyBuffer.length, 'chars');
         bleNotifyBuffer = '';
       }
@@ -4063,9 +4959,10 @@
       if (bleNotifyBuffer.includes('\n')) {
         const lines = bleNotifyBuffer.split('\n');
         for (let i = 0; i < lines.length - 1; i++) {
-          const line = lines[i].trim();
+          const rawLine = lines[i].replace(/\r+$/, '');
+          const line = rawLine.trim();
           if (line.length > 0) {
-            handleEsp32IncomingLine(line, 'BLE');
+            handleEsp32IncomingLine(line, 'BLE', rawLine);
             if (window.onBleResponseCallback) {
               window.onBleResponseCallback(line);
             }
@@ -4083,7 +4980,9 @@
       return new Promise((resolve) => {
         cmdWriteQueue = cmdWriteQueue.then(async () => {
           if (window.esp32BleDevice && window.esp32BleRxChar && window.esp32BleDevice.gatt && window.esp32BleDevice.gatt.connected) {
-            bleNotifyBuffer = ''; // Reset notification buffer right before writing to GATT Rx
+            if (!logDownloadState.active && !bleLiveStreamActive && cmd !== 'PING\n') {
+              bleNotifyBuffer = ''; // Reset notification buffer right before writing a fresh request to GATT Rx
+            }
             const encoder = new TextEncoder();
             const data = encoder.encode(cmd);
             const chunkSize = 240; // High throughput payload chunk size supported by MTU-negotiated BLE
@@ -4144,7 +5043,7 @@
     function startBleHeartbeat() {
       stopBleHeartbeat();
       bleHeartbeatTimer = setInterval(async () => {
-        if (activeConnectionType === 'bluetooth' && window.esp32BleRxChar) {
+        if (activeConnectionType === 'bluetooth' && window.esp32BleRxChar && !logDownloadState.active) {
           try {
             await sendESP32Command('PING\n');
           } catch(e) {
@@ -4195,6 +5094,13 @@
       }
 
       const isConnected = (type === 'usb' || type === 'bluetooth');
+      if (isConnected) {
+        esp32ClockSynced = false;
+        syncEsp32RealTime();
+      } else {
+        esp32ClockSynced = false;
+        bleLiveStreamActive = false;
+      }
       const syncBtn = document.getElementById('btnSyncESP32');
       if (syncBtn) {
         syncBtn.disabled = !isConnected;
@@ -4214,6 +5120,20 @@
         mouseScanBtn.style.opacity = isConnected ? '1.0' : '0.4';
         mouseScanBtn.style.cursor = isConnected ? 'pointer' : 'not-allowed';
       }
+
+      const logsModal = document.getElementById('logsModal');
+      if (logsModal && logsModal.style.display !== 'none') {
+        if (activeLogsTab === 'live') {
+          renderLiveLogConsole();
+          if (type === 'bluetooth') {
+            setBleLiveSubscription(true);
+          }
+        } else if (isConnected) {
+          requestLogsList();
+        } else {
+          renderLogsListModal();
+        }
+      }
     }
 
     function onGattDisconnected(e) {
@@ -4227,6 +5147,9 @@
 
     async function disconnectAllChannels() {
       stopBleHeartbeat();
+      abortLogDownload('', false);
+      bleLiveStreamActive = false;
+      esp32ClockSynced = false;
       activeConnectionType = 'none';
       pendingAuthNonce = null;
       bleNotifyBuffer = '';

@@ -15,6 +15,7 @@
 #include "usb_manager.h"
 #include "led_indicator.h"
 #include "boot_button.h"
+#include "log_manager.h"
 
 Preferences preferences;
 
@@ -229,21 +230,23 @@ static void kvmEngineTask(void* pvParameters) {
 }
 
 void logPrint(const char* format, ...) {
-    unsigned long ms = millis();
     char buffer[408];
-    snprintf(buffer, sizeof(buffer), "[%02lu:%02lu:%02lu.%03lu] ", (ms / 3600000) % 24, (ms / 60000) % 60, (ms / 1000) % 60, ms % 1000);
+    log_manager_format_timestamp(buffer, sizeof(buffer));
     size_t offset = strlen(buffer);
     va_list args;
     va_start(args, format);
     vsnprintf(buffer + offset, sizeof(buffer) - offset, format, args);
     va_end(args);
     Serial.println(buffer);
+    log_manager_append_line(buffer);
 }
 
 void setup() {
     Serial.setRxBufferSize(16384);
     Serial.begin(115200);
     delay(2000);
+
+    log_manager_init();
     
     logPrint("--- ESP32 KVM Switcher Started (Firmware v%d) ---", FIRMWARE_VERSION);
 
@@ -285,7 +288,9 @@ void loop() {
     if (!bleCmdQueue.empty()) {
         String cmd = bleCmdQueue.front();
         bleCmdQueue.erase(bleCmdQueue.begin());
-        logPrint("[BLE RX CMD]: %s", cmd.c_str());
+        if (!cmd.equalsIgnoreCase("PING")) {
+            logPrint("[BLE RX CMD]: %s", cmd.c_str());
+        }
         processCommand(cmd, true); // isBleSource = true (requires WEB_BLE_AUTH_PASSPHRASE)
     }
 

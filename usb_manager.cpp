@@ -1,6 +1,7 @@
 #include "usb_manager.h"
 #include "logi_bolt.h"
 #include "usb_device_engine.h"
+#include "log_manager.h"
 #include "driver/periph_ctrl.h"
 #include "soc/periph_defs.h"
 #include "soc/usb_wrap_reg.h"
@@ -20,6 +21,7 @@ void usb_manager_switch_to(UsbKvmMode newMode) {
         logPrint("[USB MGR] Hardware USB role swap requested (%s -> %s). Rebooting ESP32 cleanly...",
                  s_currentMode == USB_KVM_MODE_HOST_BOLT ? "Host (Bolt)" : "Device (PC)",
                  newMode == USB_KVM_MODE_HOST_BOLT ? "Host (Bolt)" : "Device (PC)");
+        log_manager_flush_sync();
         delay(100);
         esp_restart();
     }
@@ -166,6 +168,7 @@ void usb_manager_loop() {
                     logPrint("[USB MGR] >>> (This is an intentional restart, NOT a crash!) <<<");
                     logPrint("[USB MGR] ========================================================");
                     logi_bolt_deinit();
+                    log_manager_flush_sync();
                     delay(100);
                     esp_restart();
                 }
@@ -191,6 +194,7 @@ void usb_manager_loop() {
                     logPrint("[USB MGR] >>> Controlled reboot in progress to swap USB role (Device -> Host) <<<");
                     logPrint("[USB MGR] >>> (This is an intentional restart, NOT a crash!) <<<");
                     logPrint("[USB MGR] ========================================================");
+                    log_manager_flush_sync();
                     delay(100);
                     esp_restart();
                 }

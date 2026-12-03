@@ -5,6 +5,7 @@
 #include "ble_central.h"
 #include "logi_bolt.h"
 #include "usb_device_engine.h"
+#include "log_manager.h"
 #include <ArduinoJson.h>
 #include "mbedtls/sha256.h"
 
@@ -53,16 +54,19 @@ void sendConfigResponse(const String& response) {
     String fullResp = response;
     if (!fullResp.endsWith("\n")) fullResp += "\n";
     Serial.print(fullResp);
-    if (configTxChar) {
+    if (isWebServiceModeActive() && configTxChar && configTxChar->getSubscribedCount() > 0) {
         size_t len = fullResp.length();
         size_t chunkSize = 240; // Safe chunk size to avoid exhausting BLE packet memory
 
-        logPrint("[BLE TX] Sending %d bytes in %d-byte chunks...", (int)len, (int)chunkSize);
+        if (!response.equals("PONG")) {
+            logPrint("[BLE TX] Sending %d bytes in %d-byte chunks...", (int)len, (int)chunkSize);
+        }
 
         for (size_t i = 0; i < len; i += chunkSize) {
             String chunk = fullResp.substring(i, min(i + chunkSize, len));
             configTxChar->setValue((const uint8_t*)chunk.c_str(), chunk.length());
             configTxChar->notify();
+            lastConfigActivityTime = millis();
             vTaskDelay(pdMS_TO_TICKS(35)); // Yield CPU to IDLE task and let NimBLE host flush HCI buffers
         }
     }
@@ -75,6 +79,7 @@ void processCommand(String input, bool isBleSource) {
     lastConfigActivityTime = millis();
 
     if (input.equalsIgnoreCase("CLOSE_WEB")) {
+        log_manager_set_ble_live(false);
         logPrint("[BLE Server] 🟣 Web client sent CLOSE_WEB. Shutting down Web Service.");
         isWebBleAuthenticated = false;
         currentAuthNonce = "";
@@ -370,6 +375,76 @@ void processCommand(String input, bool isBleSource) {
             }
         }
         logPrint("--- [END CONNECTED DEVICES STATUS] ---");
+    } else if (input.startsWith("SYNC_TIME ")) {
+        String msStr = input.substring(10);
+        msStr.trim();
+        uint32_t msOfDay = (uint32_t)strtoul(msStr.c_str(), nullptr, 10);
+        log_manager_sync_time_ms(msOfDay);
+        sendConfigResponse("OK_SYNC_TIME");
+    } else if (input.startsWith("LIVE_LOG ")) {
+        String mode = input.substring(9);
+        mode.trim();
+        bool enable = mode.equalsIgnoreCase("ON") || mode.equals("1");
+        if (isBleSource) {
+            log_manager_set_ble_live(enable);
+        } else {
+            log_manager_set_ble_live(false);
+            if (enable) {
+                log_manager_send_uart_tail();
+            }
+        }
+        sendConfigResponse(enable ? "OK_LIVE_LOG ON" : "OK_LIVE_LOG OFF");
+    } else if (input == "GET_LOGS_LIST") {
+        size_t totalB = 0, usedB = 0;
+        std::vector<LogFileEntry> files = log_manager_list_files(&totalB, &usedB);
+        JsonDocument doc;
+        doc["current"] = log_manager_get_current_name();
+        doc["usedKb"] = (uint32_t)((usedB + 1023) / 1024);
+        doc["totalKb"] = (uint32_t)(totalB / 1024);
+        JsonArray arr = doc["files"].to<JsonArray>();
+        for (const auto& f : files) {
+            JsonObject obj = arr.add<JsonObject>();
+            obj["name"] = f.name;
+            obj["size"] = (uint32_t)f.size;
+        }
+        String out;
+        serializeJson(doc, out);
+        sendConfigResponse("LOGS_LIST " + out);
+    } else if (input.startsWith("GET_LOG_FILE ")) {
+        String fname = input.substring(13);
+        fname.trim();
+        log_manager_stream_web_file(fname, isBleSource);
+    } else if (input.startsWith("DELETE_LOG_FILE ")) {
+        String fname = input.substring(16);
+        fname.trim();
+        if (log_manager_delete_file(fname)) {
+            sendConfigResponse("OK_DELETE_LOG " + fname);
+        } else {
+            sendConfigResponse("LOG_ERROR Failed to delete " + fname);
+        }
+    } else if (input.equalsIgnoreCase("CLEAR_LOGS")) {
+        int deleted = log_manager_clear_all();
+        sendConfigResponse("OK_CLEAR_LOGS " + String(deleted));
+    } else if (!isBleSource && (input.startsWith("TIME ") || input.startsWith("time "))) {
+        String tStr = input.substring(5);
+        tStr.trim();
+        int c1 = tStr.indexOf(':');
+        if (c1 > 0) {
+            int hh = tStr.substring(0, c1).toInt();
+            int c2 = tStr.indexOf(':', c1 + 1);
+            int mm = (c2 > c1) ? tStr.substring(c1 + 1, c2).toInt() : tStr.substring(c1 + 1).toInt();
+            int ss = (c2 > c1) ? tStr.substring(c2 + 1).toInt() : 0;
+            if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60 && ss >= 0 && ss < 60) {
+                uint32_t msOfDay = (uint32_t)(hh * 3600UL + mm * 60UL + ss) * 1000UL;
+                log_manager_sync_time_ms(msOfDay);
+                logPrint("[LOGGER] Wall-clock time set manually -> %02d:%02d:%02d", hh, mm, ss);
+            }
+        }
+    } else if (!isBleSource && input.equalsIgnoreCase("LOGS")) {
+        log_manager_print_uart_list();
+    } else if (!isBleSource && (input.equalsIgnoreCase("LOG") || input.startsWith("LOG ") || input.startsWith("log "))) {
+        String sel = (input.length() > 3) ? input.substring(4) : "";
+        log_manager_dump_uart_file(sel);
     } else if (input.startsWith("CLEAR_BONDS")) {
         int count = NimBLEDevice::getNumBonds();
         logPrint("[BLE] CLEAR_BONDS requested. Found %d bonded device(s).", count);
@@ -394,6 +469,7 @@ void processCommand(String input, bool isBleSource) {
         NimBLEDevice::deleteAllBonds();
 
         logPrint("[BLE] ✅ CLEAR_BONDS complete! Deleted %d bond(s). Restarting ESP32 in 500ms...", count);
+        log_manager_flush_sync();
         Serial.printf("OK_CLEAR_BONDS %d\n", count);
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_restart();

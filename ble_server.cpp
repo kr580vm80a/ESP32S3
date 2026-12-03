@@ -9,6 +9,7 @@
 #include "usb_manager.h"
 #include "usb_device_engine.h"
 #include "led_indicator.h"
+#include "log_manager.h"
 #include <esp_mac.h>
 #include "nimble/nimble/host/services/gatt/include/services/gatt/ble_svc_gatt.h"
 #include "nimble/nimble/host/services/gap/include/services/gap/ble_svc_gap.h"
@@ -326,6 +327,7 @@ void activateWebServiceMode() {
 
 void deactivateWebServiceMode() {
     if (!g_webServiceActive) return;
+    log_manager_set_ble_live(false);
     g_webServiceActive = false;
     g_webClientConnected = false;
     g_webClientConnHandle = BLE_HS_CONN_HANDLE_NONE;

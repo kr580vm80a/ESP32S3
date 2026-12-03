@@ -17,10 +17,12 @@ void logPrint(const char* format, ...);
 static volatile int s_usbHostOs = -1;
 static volatile bool s_seenMsftDescriptor = false;
 static String s_usbBoundMac = "";
+static bool s_usbDetectionAttempted = false;
 static volatile bool s_probeActive = false;
 static volatile uint32_t s_probeStartTime = 0;
 static volatile int s_probeTargetOs = -1;
 static volatile bool s_probeSentRelease = false;
+static uint8_t s_probeInitialLeds[MAX_SUPPORTED_KVM_CLIENTS] = {0};
 
 // Override TinyUSB weak callback to catch Microsoft OS String Descriptor (0xEE)
 extern "C" uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
@@ -131,18 +133,18 @@ static void scheduleUsbUnplugFailoverCheck(const String& unpluggedMac) {
         delete (String*)param;
         // Give the unplugged PC ~3.5s to auto-reconnect over BLE once Hardware Whitelist is unlocked
         vTaskDelay(pdMS_TO_TICKS(3500));
-        if (usb_manager_is_pc_connected() && usb_device_get_bound_mac().equalsIgnoreCase(targetMac)) {
+        if (usb_manager_is_pc_connected() && usb_device_get_bound_mac().equals(targetMac)) {
             vTaskDelete(NULL);
             return;
         }
         bool hasBle = false;
         for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
-            if (kvmClients[k].active && kvmClients[k].mac.equalsIgnoreCase(targetMac)) {
+            if (kvmClients[k].active && kvmClients[k].mac.equals(targetMac)) {
                 hasBle = true;
                 break;
             }
         }
-        if (!hasBle && monitorCount > 0 && monitors[currentMonitorIndex].mac.equalsIgnoreCase(targetMac)) {
+        if (!hasBle && monitorCount > 0 && monitors[currentMonitorIndex].mac.equals(targetMac)) {
             isCalibrated = false;
             firstConnectedPcMac = "";
             for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
@@ -166,6 +168,7 @@ static void scheduleUsbUnplugFailoverCheck(const String& unpluggedMac) {
 
 void usb_device_clear_bound_mac() {
     s_usbBoundMac = "";
+    s_usbDetectionAttempted = false;
 }
 
 void usb_device_check_detection() {
@@ -177,7 +180,7 @@ void usb_device_check_detection() {
     String matchingMacs[MAX_SUPPORTED_KVM_CLIENTS];
     for (int i = 0; i < monitorCount; i++) {
         if (monitors[i].os == s_usbHostOs && monitors[i].mac.length() > 0 &&
-            !monitors[i].mac.equalsIgnoreCase("USB") && !monitors[i].mac.equalsIgnoreCase("USB-C")) {
+            !monitors[i].mac.equals("USB")) {
             bool found = false;
             for (int m = 0; m < matchingCount; m++) {
                 if (matchingMacs[m].equals(monitors[i].mac)) { found = true; break; }
@@ -189,48 +192,36 @@ void usb_device_check_detection() {
     }
 
     if (matchingCount == 0) {
-        logPrint("[USB DETECT] No layout monitor matched detected OS (%s)",
+        logPrint("[USB DETECT] No layout monitor matched detected OS (%s) -> Foreign USB-C Direct Pass-Through (Boundless) active!",
                  s_usbHostOs == OS_WINDOWS ? "Windows" : "macOS");
         return;
     }
 
-    if (matchingCount == 1) {
-        usb_device_set_bound_mac(matchingMacs[0]);
-        logPrint("[USB DETECT] >>> Instant Match: Only 1 %s in layout -> USB bound to %s (1000Hz) <<<",
-                 (s_usbHostOs == OS_WINDOWS ? "Windows PC" : "MacBook"), s_usbBoundMac.c_str());
-        return;
-    }
-
-    // Multiple candidates (>= 2): check how many are currently connected via BLE
+    // Check how many matching-OS layout PCs are currently connected via BLE
     int connectedBleCount = 0;
-    String connectedBleMacs[MAX_SUPPORTED_KVM_CLIENTS];
-    String disconnectedMacs[MAX_SUPPORTED_KVM_CLIENTS];
-    int disconnectedCount = 0;
-
     for (int m = 0; m < matchingCount; m++) {
-        bool isConn = false;
         for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
             if (kvmClients[k].active && kvmClients[k].conn_id != BLE_HS_CONN_HANDLE_NONE &&
                 kvmClients[k].mac.equals(matchingMacs[m])) {
-                isConn = true;
+                connectedBleCount++;
                 break;
             }
-        }
-        if (isConn) {
-            connectedBleMacs[connectedBleCount++] = matchingMacs[m];
-        } else {
-            disconnectedMacs[disconnectedCount++] = matchingMacs[m];
         }
     }
 
     if (connectedBleCount == 0) {
-        logPrint("[USB DETECT] Multiple %s candidates (%d in layout), but 0 connected via BLE. Waiting for BLE connect...",
-                 (s_usbHostOs == OS_WINDOWS ? "Windows" : "macOS"), matchingCount);
+        logPrint("[USB DETECT] %d %s candidate(s) in layout, 0 connected via BLE -> Foreign USB-C Direct Pass-Through (Boundless) active until BLE verifies!",
+                 matchingCount, (s_usbHostOs == OS_WINDOWS ? "Windows" : "macOS"));
         return;
     }
 
-    // Trigger Echo Probe
-    logPrint("[USB DETECT] Starting Echo Probe for %s (%d BLE connected candidates)...",
+    // Snapshot initial LED states before sending Echo Probe so toggle works regardless of initial Caps/Scroll state
+    for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
+        s_probeInitialLeds[k] = kvmClients[k].ledState;
+    }
+
+    // Trigger Echo Probe to cryptographically verify whether USB-C host is actually the BLE layout PC
+    logPrint("[USB DETECT] Starting Echo Probe for %s (%d BLE connected candidate(s))...",
              (s_usbHostOs == OS_WINDOWS ? "Windows (ScrollLock)" : "macOS (CapsLock)"), connectedBleCount);
     s_probeActive = true;
     s_probeStartTime = millis();
@@ -252,12 +243,27 @@ void usb_device_check_detection() {
 
 void usb_device_on_ble_led_report(const String& mac, uint8_t leds) {
     if (!s_probeActive) return;
-    bool match = false;
-    if (s_probeTargetOs == OS_WINDOWS && (leds & 0x04)) {
-        match = true;
-    } else if (s_probeTargetOs == OS_MAC && (leds & 0x02)) {
-        match = true;
+
+    bool isCandidate = false;
+    for (int i = 0; i < monitorCount; i++) {
+        if (monitors[i].os == s_probeTargetOs && monitors[i].mac.equals(mac)) {
+            isCandidate = true;
+            break;
+        }
     }
+    if (!isCandidate) return;
+
+    uint8_t mask = (s_probeTargetOs == OS_WINDOWS) ? 0x04 : 0x02;
+    bool match = false;
+    for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
+        if (kvmClients[k].mac.equals(mac)) {
+            if (((leds ^ s_probeInitialLeds[k]) & mask) != 0) {
+                match = true;
+            }
+            break;
+        }
+    }
+
     if (match) {
         s_probeActive = false;
         usb_device_set_bound_mac(mac);
@@ -282,7 +288,7 @@ void usb_device_on_ble_connect(const String& mac, int os) {
     if (!usb_device_is_connected()) return;
     if (s_usbHostOs == -1) return;
     if (os != s_usbHostOs) return;
-    if (s_usbBoundMac.equalsIgnoreCase(mac) && !s_probeActive) {
+    if (s_usbBoundMac.equals(mac) && !s_probeActive) {
         logPrint("[USB DETECT] USB-bound PC %s reconnected via BLE while USB-C is active -> Ejecting BLE link...", mac.c_str());
         ejectUsbBoundBleClient();
         return;
@@ -332,7 +338,9 @@ void usb_device_loop() {
         }
         logPrint("[USB DEVICE] Host PC MOUNTED device (Ready for 1000Hz HID)! Detected OS: %s",
                  (s_usbHostOs == OS_WINDOWS) ? "Windows (MSFT100)" : "macOS / Apple HID");
+        s_usbDetectionAttempted = true;
         usb_device_check_detection();
+        updateSmartAccumulatorProfile();
     }
     if (s_eventUnmounted) {
         s_eventUnmounted = false;
@@ -352,6 +360,12 @@ void usb_device_loop() {
                 if (monitorCount > 0 && monitors[currentMonitorIndex].mac.equals(oldBoundMac)) {
                     scheduleUsbUnplugFailoverCheck(oldBoundMac);
                 }
+            } else {
+                logPrint("[USB DEVICE] Foreign USB-C PC UNMOUNTED! Returning control to BLE layout.");
+                updateKvmPowerAndRateProfiles("", true);
+                if (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount) {
+                    syncPhysicalKeyboardLedsForPc(monitors[currentMonitorIndex].mac);
+                }
             }
         }
     }
@@ -365,6 +379,12 @@ void usb_device_loop() {
             if (monitorCount > 0 && monitors[currentMonitorIndex].mac.equals(s_usbBoundMac)) {
                 scheduleUsbUnplugFailoverCheck(s_usbBoundMac);
             }
+        } else {
+            logPrint("[USB DEVICE] Foreign USB-C Bus Suspended -> Returning control to BLE layout.");
+            updateKvmPowerAndRateProfiles("", true);
+            if (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount) {
+                syncPhysicalKeyboardLedsForPc(monitors[currentMonitorIndex].mac);
+            }
         }
     }
     if (s_eventResumed) {
@@ -377,14 +397,16 @@ void usb_device_loop() {
     }
 
     // Authoritative hardware state synchronization:
-    // If TinyUSB is ready (tud_ready()), ensure OS and layout binding are active!
+    // If TinyUSB is ready (tud_ready()), ensure OS and layout binding are checked once!
     if (s_usbDeviceStarted && tud_ready()) {
         if (s_usbHostOs == -1) {
             s_usbHostOs = s_seenMsftDescriptor ? OS_WINDOWS : OS_MAC;
         }
-        if (s_usbBoundMac.length() == 0) {
-            logPrint("[USB DEVICE] Hardware link ready (1000Hz HID)! Binding layout to USB...");
+        if (s_usbBoundMac.length() == 0 && !s_usbDetectionAttempted) {
+            s_usbDetectionAttempted = true;
+            logPrint("[USB DEVICE] Hardware link ready (1000Hz HID)! Checking layout binding for USB...");
             usb_device_check_detection();
+            updateSmartAccumulatorProfile();
         }
     }
     if (s_hasPendingLeds) {
@@ -397,7 +419,7 @@ void usb_device_loop() {
         }
     }
 
-    // Active probe timeout & elimination handling
+    // Active probe timeout handling
     if (s_probeActive) {
         uint32_t elapsed = millis() - s_probeStartTime;
         // Release CapsLock after 80ms for Mac
@@ -406,10 +428,10 @@ void usb_device_loop() {
             usb_device_send_keyboard(rel);
             s_probeSentRelease = true;
         }
-        // Timeout after 250ms
-        if (elapsed >= 250) {
+        // Timeout after 400ms
+        if (elapsed >= 400) {
             s_probeActive = false;
-            logPrint("[USB DETECT] Probe timeout: No connected BLE client echoed.");
+            logPrint("[USB DETECT] Probe timeout: No BLE client echoed -> Foreign USB-C Direct Pass-Through (Boundless) active!");
             if (s_probeTargetOs == OS_MAC) {
                 uint8_t p[8] = {0, 0, 0x39, 0, 0, 0, 0, 0};
                 usb_device_send_keyboard(p);
@@ -422,42 +444,7 @@ void usb_device_loop() {
                 uint8_t rel[8] = {0};
                 usb_device_send_keyboard(rel);
             }
-
-            // Apply Elimination Principle:
-            int matchingCount = 0;
-            String matchingMacs[MAX_SUPPORTED_KVM_CLIENTS];
-            for (int i = 0; i < monitorCount; i++) {
-                if (monitors[i].os == s_probeTargetOs && monitors[i].mac.length() > 0 &&
-                    !monitors[i].mac.equalsIgnoreCase("USB") && !monitors[i].mac.equalsIgnoreCase("USB-C")) {
-                    bool f = false;
-                    for (int m = 0; m < matchingCount; m++) {
-                        if (matchingMacs[m].equals(monitors[i].mac)) { f = true; break; }
-                    }
-                    if (!f && matchingCount < MAX_SUPPORTED_KVM_CLIENTS) {
-                        matchingMacs[matchingCount++] = monitors[i].mac;
-                    }
-                }
-            }
-            int disconnectedCount = 0;
-            String disconnectedMacs[MAX_SUPPORTED_KVM_CLIENTS];
-            for (int m = 0; m < matchingCount; m++) {
-                bool isConn = false;
-                for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
-                    if (kvmClients[k].active && kvmClients[k].conn_id != BLE_HS_CONN_HANDLE_NONE &&
-                        kvmClients[k].mac.equals(matchingMacs[m])) {
-                        isConn = true;
-                        break;
-                    }
-                }
-                if (!isConn) {
-                    disconnectedMacs[disconnectedCount++] = matchingMacs[m];
-                }
-            }
-            if (disconnectedCount == 1) {
-                usb_device_set_bound_mac(disconnectedMacs[0]);
-                logPrint("[USB DETECT] >>> Elimination Match: Connected BLE client(s) did not echo -> USB bound to %s (1000Hz) <<<",
-                         s_usbBoundMac.c_str());
-            }
+            updateSmartAccumulatorProfile();
         }
     }
 }

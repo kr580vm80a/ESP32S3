@@ -25,7 +25,7 @@ static TaskHandle_t hostScanTaskHandle = NULL;
 
 static bool isSameDeviceMacPrefix(const String& mac1, const String& mac2, int maxLastByteDiff = 3) {
     if (mac1.length() < 17 || mac2.length() < 17) return false;
-    if (!mac1.substring(0, 15).equalsIgnoreCase(mac2.substring(0, 15))) {
+    if (!mac1.substring(0, 15).equals(mac2.substring(0, 15))) {
         return false;
     }
     int b1 = (int)strtol(mac1.substring(15, 17).c_str(), NULL, 16);
@@ -120,7 +120,7 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         bool mouseMatch = false;
 
         if (!isKbMac && targetMouseMac.length() > 0) {
-            if (devMac.equalsIgnoreCase(targetMouseMac)) {
+            if (devMac.equals(targetMouseMac)) {
                 mouseMatch = true;
             } else if (isSameDeviceMacPrefix(targetMouseMac, devMac, 3) && (isMouseAppearance || hasHidService)) {
                 int diff = (int)strtol(devMac.substring(15, 17).c_str(), NULL, 16) - (int)strtol(targetMouseMac.substring(15, 17).c_str(), NULL, 16);
@@ -142,7 +142,7 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         // 2. Keyboard Check (Exact match OR dynamic +/-3 MAC shift from same physical device)
         bool kbMatch = false;
         if (!mouseMatch && targetKeyboardMac.length() > 0) {
-            if (devMac.equalsIgnoreCase(targetKeyboardMac)) {
+            if (devMac.equals(targetKeyboardMac)) {
                 kbMatch = true;
             } else if (isSameDeviceMacPrefix(targetKeyboardMac, devMac, 3) && (isKeyboardAppearance || hasHidService)) {
                 int diff = (int)strtol(devMac.substring(15, 17).c_str(), NULL, 16) - (int)strtol(targetKeyboardMac.substring(15, 17).c_str(), NULL, 16);
@@ -207,7 +207,7 @@ void startHostReconnectTask() {
                 continue;
             }
 
-            if (isConnectingToMouse || isConnectingToKeyboard || doConnectMouse || doConnectKeyboard) {
+            if (isConnectingToMouse || isConnectingToKeyboard || doConnectMouse || doConnectKeyboard || isAnyPcHandshaking()) {
                 NimBLEScan* pScan = NimBLEDevice::getScan();
                 if (pScan && pScan->isScanning()) {
                     pScan->stop();

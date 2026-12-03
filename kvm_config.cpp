@@ -25,6 +25,7 @@ String readNvsBlob(Preferences& pref, const char* key, const String& fallback) {
 }
 
 void saveMouseToNvsLayout(String mac, String name) {
+    mac.toLowerCase();
     targetMouseMac = mac;
     targetMouseName = name;
     preferences.begin(NVS_NAMESPACE, false);
@@ -35,6 +36,7 @@ void saveMouseToNvsLayout(String mac, String name) {
 }
 
 void saveKeyboardToNvsLayout(String mac, String name) {
+    mac.toLowerCase();
     targetKeyboardMac = mac;
     targetKeyboardName = name;
     preferences.begin(NVS_NAMESPACE, false);
@@ -124,11 +126,11 @@ String buildConfigJson() {
     JsonArray clientsArr = doc["clients"].as<JsonArray>();
     for (JsonObject c : clientsArr) {
         String cMac = c["mac"] | "";
-        c["connected"] = (usbBoundMac.length() > 0 && cMac.equalsIgnoreCase(usbBoundMac));
+        c["connected"] = (usbBoundMac.length() > 0 && cMac.equals(usbBoundMac));
     }
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         bool isClientActive = kvmClients[i].active ||
-                              (usbBoundMac.length() > 0 && kvmClients[i].mac.equalsIgnoreCase(usbBoundMac));
+                              (usbBoundMac.length() > 0 && kvmClients[i].mac.equals(usbBoundMac));
         if (isClientActive && kvmClients[i].mac.length() > 0) {
             String activeMac = kvmClients[i].mac;
             bool exists = false;

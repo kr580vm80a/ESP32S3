@@ -11,6 +11,7 @@
 static String bleRxBuffer = "";
 
 void ConfigTxCallbacks::onSubscribe(NimBLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc, uint16_t subValue) {
+    if (!isWebServiceModeActive()) return;
     if (subValue > 0 && desc) {
         markClientAsWebConfig(desc->conn_handle);
     } else if (subValue == 0) {
@@ -240,6 +241,9 @@ void processCommand(String input, bool isBleSource) {
         logPrint("--- [END NVS FLASH DUMP] ---");
 
         logPrint("--- [CONNECTED DEVICES STATUS] ---");
+        logPrint("[KVM Cursor Mode] %s",
+                 isForeignUsbOverrideActive() ? "BOUNDLESS (Foreign USB-C Override 1000Hz)" :
+                 (isBoundlessModeActive() ? "BOUNDLESS (1:1 Direct Pass-Through)" : "MULTI-PC VIRTUAL DESKTOP (Borders Active)"));
 
         // 1. USB-C PC Connection
         if (usb_device_is_connected()) {
@@ -248,7 +252,7 @@ void processCommand(String input, bool isBleSource) {
             String boundMac = usb_device_get_bound_mac();
             String wlExcl = getActiveAdvExcludedMac();
             logPrint("[USB-C PC] Connected (1000Hz HID, Latency: 0) | Bound MAC: %s | Detected OS: %s | BLE Ejected / Whitelist Locked: %s",
-                     boundMac.length() > 0 ? boundMac.c_str() : "None", osStr,
+                     boundMac.length() > 0 ? boundMac.c_str() : "None (Foreign Direct)", osStr,
                      boundMac.length() > 0 ? "YES (Radio Slot Freed)" : (wlExcl.length() > 0 ? wlExcl.c_str() : "NO"));
         } else {
             logPrint("[USB-C PC] Disconnected");

@@ -11,6 +11,7 @@ static float subpixelY = 0.0f;
 static float effectiveSubpixelX = 0.0f;
 static float effectiveSubpixelY = 0.0f;
 static TaskHandle_t bootCalibTaskHandle = NULL;
+static bool s_wasBoundless = true;
 
 void resetSubpixelAccumulators() {
     subpixelX = 0.0f;
@@ -26,7 +27,17 @@ volatile uint32_t g_lastUserActivityMs = 0;
 volatile SmartAccumulatorConfig g_smartAccumConfig = { true, 1, 0 };
 
 uint16_t getActivePcConnItvl() {
-    if (monitorCount == 0 || currentMonitorIndex >= monitorCount) return 6;
+    if (isForeignUsbOverrideActive()) return 1; // USB 1000Hz (1ms)
+    if (monitorCount == 0 || currentMonitorIndex >= monitorCount) {
+        if (usb_manager_is_pc_connected()) return 1;
+        for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+            if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE) {
+                ble_gap_conn_desc d;
+                if (ble_gap_conn_find(kvmClients[i].conn_id, &d) == 0) return d.conn_itvl;
+            }
+        }
+        return 6;
+    }
     MonitorConfig& curMon = monitors[currentMonitorIndex];
     uint16_t handle = getTargetConnHandle(curMon.mac);
     if (handle == CONN_HANDLE_USB_DEVICE) return 1; // USB 1000Hz (1ms)
@@ -577,17 +588,30 @@ void calibrateFirstConnectedPcToCenter(String targetMac) {
     uint16_t connHandle = getTargetConnHandle(targetMac);
     if (connHandle == BLE_HS_CONN_HANDLE_NONE) return;
 
+    int firstMatchIdx = -1;
     currentMonitorIndex = 0;
     for (int i = 0; i < monitorCount; i++) {
-        if (monitors[i].isPrimary && monitors[i].mac.equals(targetMac)) {
-            currentMonitorIndex = i;
-            break;
+        if (monitors[i].mac.equals(targetMac)) {
+            if (firstMatchIdx == -1) firstMatchIdx = i;
+            if (monitors[i].isPrimary) {
+                currentMonitorIndex = i;
+                firstMatchIdx = i;
+                break;
+            }
         }
     }
+    if (firstMatchIdx != -1) currentMonitorIndex = firstMatchIdx;
+
     MonitorConfig& mon = monitors[currentMonitorIndex];
     virtualX = mon.x + (mon.width / 2);
     virtualY = mon.y + (mon.height / 2);
-    sendAbsoluteCoordinates(connHandle, currentMonitorIndex, virtualX, virtualY, "BOOT POSITION");
+    if (!isBoundlessModeActive()) {
+        s_wasBoundless = false;
+        sendAbsoluteCoordinates(connHandle, currentMonitorIndex, virtualX, virtualY, "BOOT POSITION");
+    } else {
+        logPrint("[BOOT READY] Boundless 1:1 mode on PC %s (Mon #%d: %s) -> Center jump skipped",
+                 mon.mac.c_str(), mon.id, mon.name.c_str());
+    }
     updateKvmPowerAndRateProfiles(mon.mac, true);
     syncPhysicalKeyboardLedsForPc(mon.mac);
     led_indicator_trigger_flash(mon.os, 300);
@@ -609,16 +633,36 @@ void onBleClientHidSubscribed(const String &mac, NimBLECharacteristic *pChar) {
         if (pChar == absInputChar || pChar == inputChar) isReadyForAbs = true;
     }
 
+    bool firstSubOnConn = false;
     if (isReadyForAbs) {
         for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
             if (kvmClients[i].active && kvmClients[i].mac.equals(mac)) {
+                if (!kvmClients[i].hidSubscribed) {
+                    firstSubOnConn = true;
+                }
                 kvmClients[i].hidSubscribed = true;
+                kvmClients[i].isHandshaking = false;
                 break;
             }
         }
     }
 
     if (!isReadyForAbs) return;
+
+    if (firstSubOnConn && usb_manager_is_pc_connected()) {
+        struct UsbProbeTaskArgs {
+            String mac;
+            int os;
+        };
+        UsbProbeTaskArgs* args = new UsbProbeTaskArgs{mac, clientOs};
+        xTaskCreate([](void* param) {
+            UsbProbeTaskArgs* a = (UsbProbeTaskArgs*)param;
+            vTaskDelay(pdMS_TO_TICKS(300)); // Wait for OS Keyboard LED output handler to settle
+            usb_device_on_ble_connect(a->mac, a->os);
+            delete a;
+            vTaskDelete(NULL);
+        }, "usbProbeDelay", 3072, args, 1, NULL);
+    }
 
     // Rule: The first connected PC gets calibrated
     if (!isCalibrated) {
@@ -769,11 +813,87 @@ void updateVirtualCursorAndSend(uint8_t buttons, int16_t dx, int16_t dy, int8_t 
         clearTextConverterHistory();
     }
 
-    if (monitorCount == 0) {
-        if (usb_manager_is_pc_connected()) {
-            usb_device_send_mouse(buttons, dx, dy, scroll, hScroll);
+    if (isBoundlessModeActive()) {
+        uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE;
+        int targetOs = OS_WINDOWS;
+
+        if (isForeignUsbOverrideActive()) {
+            connHandle = CONN_HANDLE_USB_DEVICE;
+            int uOs = usb_device_get_detected_os();
+            targetOs = (uOs >= 0) ? uOs : OS_WINDOWS;
+        } else if (monitorCount > 0) {
+            if (currentMonitorIndex < 0 || currentMonitorIndex >= monitorCount ||
+                getTargetConnHandle(monitors[currentMonitorIndex].mac) == BLE_HS_CONN_HANDLE_NONE) {
+                int bestIdx = -1;
+                for (int i = 0; i < monitorCount; i++) {
+                    if (monitors[i].mac.length() > 0 && getTargetConnHandle(monitors[i].mac) != BLE_HS_CONN_HANDLE_NONE) {
+                        if (bestIdx == -1 || monitors[i].isPrimary) {
+                            bestIdx = i;
+                            if (monitors[i].isPrimary) break;
+                        }
+                    }
+                }
+                if (bestIdx != -1) {
+                    currentMonitorIndex = bestIdx;
+                    virtualX = monitors[bestIdx].x + (monitors[bestIdx].width / 2);
+                    virtualY = monitors[bestIdx].y + (monitors[bestIdx].height / 2);
+                }
+            }
+            if (currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount) {
+                connHandle = getTargetConnHandle(monitors[currentMonitorIndex].mac);
+                targetOs = monitors[currentMonitorIndex].os;
+            }
+        } else {
+            for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+                if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE) {
+                    connHandle = kvmClients[i].conn_id;
+                    break;
+                }
+            }
         }
+
+        if (!s_wasBoundless) {
+            s_wasBoundless = true;
+            resetSubpixelAccumulators();
+            logPrint("[KVM ENGINE] 🚀 Direct Pass-Through (Boundless) mode active -> 1:1 raw mouse movement");
+        }
+
+        if (connHandle == BLE_HS_CONN_HANDLE_NONE) return;
+
+        uint8_t sendButtons = buttons;
+        if (targetOs == OS_MAC) {
+            sendButtons = handleMacSideMouseButtons(buttons, connHandle);
+        }
+        sendRelative12Bit(connHandle, dx, dy, sendButtons, scroll, hScroll);
         return;
+    }
+
+    if (!isCalibrated) {
+        scheduleBootCalibration();
+        return;
+    }
+
+    if (s_wasBoundless) {
+        s_wasBoundless = false;
+        if (currentMonitorIndex < 0 || currentMonitorIndex >= monitorCount ||
+            getTargetConnHandle(monitors[currentMonitorIndex].mac) == BLE_HS_CONN_HANDLE_NONE) {
+            for (int i = 0; i < monitorCount; i++) {
+                if (monitors[i].mac.length() > 0 && getTargetConnHandle(monitors[i].mac) != BLE_HS_CONN_HANDLE_NONE) {
+                    currentMonitorIndex = i;
+                    if (monitors[i].isPrimary) break;
+                }
+            }
+        }
+        MonitorConfig& mon = monitors[currentMonitorIndex];
+        virtualX = mon.x + (mon.width / 2);
+        virtualY = mon.y + (mon.height / 2);
+        resetSubpixelAccumulators();
+        uint16_t syncConn = getTargetConnHandle(mon.mac);
+        if (syncConn != BLE_HS_CONN_HANDLE_NONE) {
+            sendAbsoluteCoordinates(syncConn, currentMonitorIndex, virtualX, virtualY, "MULTI-PC SYNC");
+        }
+        logPrint("[KVM ENGINE] 🌐 Multi-PC mode engaged (%d layout PCs active) -> Borders enabled on Mon #%d (%s)",
+                 getConnectedLayoutPcCount(), mon.id, mon.name.c_str());
     }
 
     MonitorConfig& currentMon = monitors[currentMonitorIndex];
@@ -898,7 +1018,7 @@ void processMouseRawEvent(const uint8_t* pData, size_t length) {
 // Callback when HID data is received from the mouse (runs on Core 0 in nimble_host)
 // Fast non-blocking handoff to Core 1 FreeRTOS queue (< 1 microsecond)
 void MouseNotifyCallback(NimBLERemoteCharacteristic* pBLERemoteCharacteristic, uint8_t* pData, size_t length, bool isNotify) {
-    if (!pData || length < 6 || !isCalibrated || !g_inputEventQueue) return;
+    if (!pData || length < 6 || !g_inputEventQueue) return;
 
     InputEvent ev;
     ev.type = INPUT_EVENT_MOUSE_RAW;

@@ -9,8 +9,12 @@ static uint8_t s_usbClientLedState = 0;
 
 void handleUsbDeviceKeyboardLed(uint8_t leds) {
     s_usbClientLedState = leds;
+    if (isForeignUsbOverrideActive()) {
+        syncPhysicalKeyboardLedsForPc("USB");
+        return;
+    }
     String activeMac = (monitorCount > 0) ? monitors[currentMonitorIndex].mac : "";
-    if (activeMac.equalsIgnoreCase("USB") || activeMac.equalsIgnoreCase("USB-C") || getTargetConnHandle(activeMac) == CONN_HANDLE_USB_DEVICE || activeMac.length() == 0) {
+    if (activeMac.equals("USB") || getTargetConnHandle(activeMac) == CONN_HANDLE_USB_DEVICE || activeMac.length() == 0) {
         syncPhysicalKeyboardLedsForPc(activeMac.length() > 0 ? activeMac : "USB");
     }
 }
@@ -18,7 +22,7 @@ void handleUsbDeviceKeyboardLed(uint8_t leds) {
 void syncPhysicalKeyboardLedsForPc(const String& targetMac) {
     if (targetMac.length() == 0) return;
     uint8_t targetLeds = 0;
-    if (targetMac.equalsIgnoreCase("USB") || targetMac.equalsIgnoreCase("USB-C") || getTargetConnHandle(targetMac) == CONN_HANDLE_USB_DEVICE) {
+    if (targetMac.equals("USB") || getTargetConnHandle(targetMac) == CONN_HANDLE_USB_DEVICE) {
         targetLeds = s_usbClientLedState;
     } else {
         for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
@@ -60,7 +64,7 @@ void checkAndSyncCapsLock(const uint8_t* rep8) {
     }
     if (currentCapsLockPressed && !s_lastCapsLockPressed) {
         String activeMac = (monitorCount > 0) ? monitors[currentMonitorIndex].mac : "";
-        if (activeMac.equalsIgnoreCase("USB") || activeMac.equalsIgnoreCase("USB-C")) {
+        if (isForeignUsbOverrideActive() || activeMac.equals("USB")) {
             s_usbClientLedState ^= 0x02;
             syncPhysicalKeyboardLedsForPc("USB");
         } else {
@@ -92,7 +96,7 @@ void KeyboardOutputCallbacks::onWrite(NimBLECharacteristic* pCharacteristic, ble
         }
         
         String activeMac = (monitorCount > 0) ? monitors[currentMonitorIndex].mac : "";
-        bool isActivePc = (senderMac.length() > 0 && senderMac.equals(activeMac));
+        bool isActivePc = !isForeignUsbOverrideActive() && (senderMac.length() > 0 && senderMac.equals(activeMac));
         
         logPrint("[KEYBOARD LED] PC %s (conn %d) sent LED state: 0x%02X (Caps: %d, Active: %s)",
                  senderMac.c_str(), connHandle, leds, (leds & 0x02) ? 1 : 0, isActivePc ? "YES" : "NO");
@@ -1027,28 +1031,49 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
     }
 
     uint16_t targetConn = BLE_HS_CONN_HANDLE_NONE;
-    if (monitorCount > 0 && currentMonitorIndex < monitorCount) {
-        targetConn = getTargetConnHandle(monitors[currentMonitorIndex].mac);
-    }
-    if (targetConn == BLE_HS_CONN_HANDLE_NONE) {
-        if (usb_manager_is_pc_connected()) {
-            targetConn = CONN_HANDLE_USB_DEVICE;
-        } else {
-            // Fallback to any active connected PC if current monitor target is not matched
-            for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
-                if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE && isMacInActiveLayout(kvmClients[i].mac)) {
-                    targetConn = kvmClients[i].conn_id;
-                    break;
+    int targetOs = OS_WINDOWS;
+
+    if (isForeignUsbOverrideActive()) {
+        targetConn = CONN_HANDLE_USB_DEVICE;
+        int uOs = usb_device_get_detected_os();
+        targetOs = (uOs >= 0) ? uOs : OS_WINDOWS;
+    } else {
+        if (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount) {
+            targetConn = getTargetConnHandle(monitors[currentMonitorIndex].mac);
+            targetOs = monitors[currentMonitorIndex].os;
+        }
+        if (targetConn == BLE_HS_CONN_HANDLE_NONE) {
+            if (monitorCount > 0) {
+                for (int i = 0; i < monitorCount; i++) {
+                    if (monitors[i].mac.length() > 0) {
+                        uint16_t c = getTargetConnHandle(monitors[i].mac);
+                        if (c != BLE_HS_CONN_HANDLE_NONE) {
+                            currentMonitorIndex = i;
+                            targetConn = c;
+                            targetOs = monitors[i].os;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (targetConn == BLE_HS_CONN_HANDLE_NONE) {
+                if (usb_manager_is_pc_connected()) {
+                    targetConn = CONN_HANDLE_USB_DEVICE;
+                    int uOs = usb_device_get_detected_os();
+                    targetOs = (uOs >= 0) ? uOs : OS_WINDOWS;
+                } else {
+                    for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+                        if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE &&
+                            (monitorCount == 0 || isMacInActiveLayout(kvmClients[i].mac))) {
+                            targetConn = kvmClients[i].conn_id;
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
     if (targetConn == BLE_HS_CONN_HANDLE_NONE) return;
-
-    int targetOs = OS_WINDOWS;
-    if (monitorCount > 0 && currentMonitorIndex < monitorCount) {
-        targetOs = monitors[currentMonitorIndex].os;
-    }
 
     if (length == 7) {
         // 7-byte report from Logitech MX Keys: [modifiers, key1, key2, key3, key4, key5, key6]

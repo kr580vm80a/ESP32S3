@@ -8,7 +8,7 @@
 
 #define BLE_DEVICE_NAME "esp combo"
 #define BLE_WEB_SERVICE_NAME "esp"
-#define FIRMWARE_VERSION 106
+#define FIRMWARE_VERSION 107
 #define KEEPALIVE_INTERVAL_SEC 60
 #define KEEPALIVE_INTERVAL_MS (KEEPALIVE_INTERVAL_SEC * 1000)
 #define KEYBOARD_LOG false
@@ -167,6 +167,9 @@ bool isMacInActiveLayout(const String& mac);
 bool isKnownKvmClient(const String& mac);
 bool isAnyPcHandshaking();
 int getActiveLayoutPcCount();
+int getConnectedLayoutPcCount();
+bool isForeignUsbOverrideActive();
+bool isBoundlessModeActive();
 bool isConfigModeActive();
 void updateKvmPowerAndRateProfiles(String activeMac = "", bool force = false);
 void checkAndResumeAdvertising();

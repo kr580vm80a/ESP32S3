@@ -91,8 +91,9 @@ int getConnectedLayoutPcCount() {
     int connectedCount = 0;
     for (int k = 0; k < count; k++) {
         bool isConnected = false;
-        if (usb_manager_is_pc_connected() && usb_device_get_bound_mac().length() > 0 &&
-            usb_device_get_bound_mac().equals(distinctMacs[k])) {
+        if (usb_manager_is_pc_connected() &&
+            (distinctMacs[k].equals("USB") ||
+             (usb_device_get_bound_mac().length() > 0 && usb_device_get_bound_mac().equals(distinctMacs[k])))) {
             isConnected = true;
         } else {
             for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
@@ -107,6 +108,62 @@ int getConnectedLayoutPcCount() {
         }
     }
     return connectedCount;
+}
+
+bool isForeignUsbOverrideActive() {
+    if (!usb_manager_is_pc_connected()) return false;
+    if (monitorCount == 0) return true;
+    if (usb_device_get_bound_mac().length() > 0) return false;
+    for (int i = 0; i < monitorCount; i++) {
+        if (monitors[i].mac.equals("USB")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isBoundlessModeActive() {
+    if (isForeignUsbOverrideActive()) return true;
+    if (monitorCount == 0) return true;
+    if (getActiveLayoutPcCount() <= 1) return true;
+
+    // Count layout PCs that are fully ready for HID input (USB-C bound, or BLE active + HID subscribed)
+    String distinctMacs[MAX_SUPPORTED_KVM_CLIENTS];
+    int count = 0;
+    for (int i = 0; i < monitorCount; i++) {
+        if (monitors[i].mac.length() == 0) continue;
+        bool found = false;
+        for (int k = 0; k < count; k++) {
+            if (distinctMacs[k].equals(monitors[i].mac)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found && count < MAX_SUPPORTED_KVM_CLIENTS) {
+            distinctMacs[count++] = monitors[i].mac;
+        }
+    }
+
+    int readyCount = 0;
+    for (int k = 0; k < count; k++) {
+        bool isReady = false;
+        if (usb_manager_is_pc_connected() &&
+            (distinctMacs[k].equals("USB") ||
+             (usb_device_get_bound_mac().length() > 0 && usb_device_get_bound_mac().equals(distinctMacs[k])))) {
+            isReady = true;
+        } else {
+            for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+                if (kvmClients[i].active && kvmClients[i].hidSubscribed && kvmClients[i].mac.equals(distinctMacs[k])) {
+                    isReady = true;
+                    break;
+                }
+            }
+        }
+        if (isReady) {
+            readyCount++;
+        }
+    }
+    return (readyCount <= 1);
 }
 
 void disconnectNonLayoutClients();
@@ -156,12 +213,12 @@ static void syncBleWhitelist(NimBLEAdvertising* pAdvertising) {
 
     auto addAllowedMac = [&](const String& mac) {
         if (mac.length() != 17) return;
-        if (mac.equalsIgnoreCase("USB") || mac.equalsIgnoreCase("USB-C")) return;
-        if (mac.equalsIgnoreCase(excludedMac)) return;
-        if (targetMouseMac.length() > 0 && mac.equalsIgnoreCase(targetMouseMac)) return;
-        if (targetKeyboardMac.length() > 0 && mac.equalsIgnoreCase(targetKeyboardMac)) return;
+        if (mac.equals("USB")) return;
+        if (mac.equals(excludedMac)) return;
+        if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac)) return;
+        if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac)) return;
         for (int i = 0; i < allowedCount; i++) {
-            if (allowedMacs[i].equalsIgnoreCase(mac)) return;
+            if (allowedMacs[i].equals(mac)) return;
         }
         if (allowedCount < 16) {
             allowedMacs[allowedCount++] = mac;
@@ -186,7 +243,7 @@ static void syncBleWhitelist(NimBLEAdvertising* pAdvertising) {
         NimBLEAddress resolvedAddr(allowedMacs[i].c_str(), BLE_ADDR_PUBLIC);
         for (int b = 0; b < numBonds; b++) {
             NimBLEAddress bondAddr = NimBLEDevice::getBondedAddress(b);
-            if (String(bondAddr.toString().c_str()).equalsIgnoreCase(allowedMacs[i])) {
+            if (String(bondAddr.toString().c_str()).equals(allowedMacs[i])) {
                 resolvedAddr = bondAddr; // Preserves exact BLE_ADDR_PUBLIC or BLE_ADDR_RANDOM from bond
                 break;
             }
@@ -321,7 +378,7 @@ void ejectUsbBoundBleClient() {
             if (srv && bMac.length() > 0) {
                 for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
                     if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE &&
-                        kvmClients[i].mac.equalsIgnoreCase(bMac)) {
+                        kvmClients[i].mac.equals(bMac)) {
                         if (g_webServiceActive && kvmClients[i].conn_id == g_webClientConnHandle) continue;
                         logPrint("[BLE Server] 🔌 Ejecting redundant BLE connection for USB-C PC %s (conn: %d) -> 1000Hz Wired USB active & Whitelist locked",
                                  kvmClients[i].mac.c_str(), kvmClients[i].conn_id);
@@ -416,7 +473,7 @@ void checkAndResumeAdvertising() {
         disconnectNonLayoutClients();
     } else if (activeCount < maxAllowedPcConnections) {
         // Still waiting for layout PCs (or refreshing advertising when USB-C whitelist exclusion changes)
-        if (adv && (!adv->isAdvertising() || !g_activeAdvExcludedMac.equalsIgnoreCase(desiredExcludedMac))) {
+        if (adv && (!adv->isAdvertising() || !g_activeAdvExcludedMac.equals(desiredExcludedMac))) {
             logPrint("[BLE Server] Advertising active (PCs: %d/%d [Layout: %d/%d] | Mouse: %d | KB: %d | USB-Excluded: %s)", 
                      activeCount, maxAllowedPcConnections, connectedLayoutPcs, layoutPcs,
                      (mouseConnected || logi_bolt_is_mouse_connected()) ? 1 : 0, 
@@ -598,10 +655,9 @@ void updateKvmPowerAndRateProfiles(String activeMac, bool force) {
         // Check real hardware link state from NimBLE connection descriptor
         ble_gap_conn_desc desc;
         bool hasDesc = (ble_gap_conn_find(kvmClients[i].conn_id, &desc) == 0);
-        if (hasDesc && !desc.sec_state.bonded &&
-            !NimBLEDevice::isBonded(NimBLEAddress(desc.peer_ota_addr)) &&
-            !NimBLEDevice::isBonded(NimBLEAddress(desc.peer_id_addr))) {
-            // Pairing in progress for this client - do not interfere!
+        if (!hasDesc || !desc.sec_state.encrypted) {
+            // Link not yet encrypted (pairing or SMP handshake in progress) - never send LLCP param update!
+            // Prevents status=35 transaction collision and Windows HidBthLe 5s descriptor timeout.
             continue;
         }
 
@@ -770,6 +826,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                     kvmClients[i].active = true;
                     kvmClients[i].isTurbo = false;
                     kvmClients[i].hidSubscribed = false;
+                    kvmClients[i].isHandshaking = true;
+                    kvmClients[i].handshakeStartMs = millis();
                     updated = true;
                     break;
                 }
@@ -783,6 +841,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                         kvmClients[i].active = true;
                         kvmClients[i].isTurbo = false;
                         kvmClients[i].hidSubscribed = false;
+                        kvmClients[i].isHandshaking = true;
+                        kvmClients[i].handshakeStartMs = millis();
                         break;
                     }
                 }
@@ -805,15 +865,18 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                 }, "deepStbyTask", 4096, (void*)(uintptr_t)connHandle, 1, NULL);
             }
 
-            // Check if this newly connected PC resolves USB host binding
-            int pcOs = OS_WINDOWS;
-            for (int m = 0; m < monitorCount; m++) {
-                if (monitors[m].mac.equals(effectiveMac) || monitors[m].mac.equals(peerMac)) {
-                    pcOs = monitors[m].os;
-                    break;
+            // If already verified as USB-bound PC, eject redundant BLE link immediately;
+            // otherwise wait until HID subscription completes (onBleClientHidSubscribed) to run Echo Probe.
+            if (usb_device_get_bound_mac().equals(effectiveMac)) {
+                int pcOs = OS_WINDOWS;
+                for (int m = 0; m < monitorCount; m++) {
+                    if (monitors[m].mac.equals(effectiveMac) || monitors[m].mac.equals(peerMac)) {
+                        pcOs = monitors[m].os;
+                        break;
+                    }
                 }
+                usb_device_on_ble_connect(effectiveMac, pcOs);
             }
-            usb_device_on_ble_connect(effectiveMac, pcOs);
         } else {
             // Non-KVM Client (Candidate Web Bluetooth Configurator) - do NOT pollute kvmClients!
             bool slotted = false;
@@ -882,6 +945,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                 kvmClients[i].active = false;
                 kvmClients[i].isTurbo = false;
                 kvmClients[i].hidSubscribed = false;
+                kvmClients[i].isHandshaking = false;
                 break;
             }
         }
@@ -1013,9 +1077,9 @@ class SecurityCallbacks : public NimBLESecurityCallbacks {
                 scheduleBootCalibration();
             }
 
-            if (desc->sec_state.encrypted) {
-                ble_svc_gatt_changed(0x0001, 0xffff);
-            }
+            // Note: Do NOT call ble_svc_gatt_changed(0x0001, 0xffff) on routine reconnects!
+            // Our GATT table is static; sending Service Changed (0x2A05) mid-subscribe causes Windows BthLEEnum
+            // to tear down and invalidate HidBthLe's cached HID report handles.
 
             // Unified, sequential Link Setup Pipeline:
             // 1) Wait for initial GATT/HID handshake to settle
@@ -1107,6 +1171,10 @@ String getMonDisplayName(int idx) {
 }
 
 int getActiveClientOs() {
+    if (isForeignUsbOverrideActive()) {
+        int uOs = usb_device_get_detected_os();
+        return (uOs >= 0) ? uOs : OS_WINDOWS;
+    }
     if (monitorCount > 0 && currentMonitorIndex < monitorCount) {
         return monitors[currentMonitorIndex].os;
     }
@@ -1114,7 +1182,7 @@ int getActiveClientOs() {
 }
 
 uint16_t getTargetConnHandle(const String& targetMac) {
-    if (targetMac.equalsIgnoreCase("USB") || targetMac.equalsIgnoreCase("USB-C")) {
+    if (targetMac.equals("USB")) {
         if (usb_manager_is_pc_connected()) {
             return CONN_HANDLE_USB_DEVICE;
         }
@@ -1129,20 +1197,13 @@ uint16_t getTargetConnHandle(const String& targetMac) {
         }
     }
 
-    // 2. First check if target MAC has an active BLE connection
+    // 2. Check if target MAC has an active BLE connection
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE && kvmClients[i].mac.equals(targetMac)) {
             return kvmClients[i].conn_id;
         }
     }
 
-    // 3. Fallback: If target is not connected via BLE, but USB-C PC is connected (and no other PC is bound)
-    if (usb_manager_is_pc_connected()) {
-        String boundMac = usb_device_get_bound_mac();
-        if (boundMac.length() == 0) {
-            return CONN_HANDLE_USB_DEVICE;
-        }
-    }
     return BLE_HS_CONN_HANDLE_NONE;
 }
 
@@ -1191,15 +1252,15 @@ void checkKeepAlive() {
 
             // Do not send keepAlive if cursor is on this PC and user was active within last interval
             bool isCurrentActive = false;
-            if (currentActiveMac.length() > 0) {
+            if (!isForeignUsbOverrideActive() && currentActiveMac.length() > 0) {
                 if (targetMac.equals(currentActiveMac)) {
                     isCurrentActive = true;
                 } else if (usb_manager_is_pc_connected()) {
                     String boundMac = usb_device_get_bound_mac();
                     if (boundMac.length() > 0) {
-                        if ((targetMac.equalsIgnoreCase("USB") || targetMac.equalsIgnoreCase("USB-C")) && currentActiveMac.equals(boundMac)) {
+                        if (targetMac.equals("USB") && currentActiveMac.equals(boundMac)) {
                             isCurrentActive = true;
-                        } else if ((currentActiveMac.equalsIgnoreCase("USB") || currentActiveMac.equalsIgnoreCase("USB-C")) && targetMac.equals(boundMac)) {
+                        } else if (currentActiveMac.equals("USB") && targetMac.equals(boundMac)) {
                             isCurrentActive = true;
                         }
                     }

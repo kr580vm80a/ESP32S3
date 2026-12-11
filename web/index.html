@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <script>
-    const BUILD_VERSION = 309;
+    const BUILD_VERSION = 310;
     document.write('<title>ESP32 Bluetooth KVM Switcher v' + BUILD_VERSION + ' - Configuration Center</title>');
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -221,12 +221,6 @@
       border-color: rgba(248, 113, 113, 0.4);
     }
 
-    .icon-btn-primary {
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(129, 140, 248, 0.2));
-      border: 1px solid var(--primary);
-      color: var(--primary);
-    }
-
     .icon-btn-connected {
       background: rgba(52, 211, 153, 0.18) !important;
       border-color: #34d399 !important;
@@ -238,6 +232,23 @@
       background: rgba(52, 211, 153, 0.3) !important;
       color: #6ee7b7 !important;
       box-shadow: 0 0 14px rgba(52, 211, 153, 0.6) !important;
+    }
+
+    .icon-btn.saving,
+    .icon-btn.saving:hover {
+      background: #475569;
+      border-color: #475569;
+      color: #94a3b8;
+      box-shadow: none;
+      transform: none;
+      cursor: wait !important;
+      opacity: 0.6 !important;
+    }
+
+    .icon-btn-primary {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(129, 140, 248, 0.2));
+      border: 1px solid var(--primary);
+      color: var(--primary);
     }
 
     .icon-btn-primary:hover {
@@ -487,8 +498,8 @@
       </button>
 
       <!-- Material Icon Button: Scan BLE Peripherals (Disabled when disconnected) -->
-      <button class="icon-btn" id="btnScanBleMouse" disabled onclick="toggleBleMouseModal(event)" title="Scan & Bind Peripherals (Mouse / Keyboard)" style="opacity: 0.4; cursor: not-allowed;">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="12" height="12" rx="2"></rect><path d="M5 9.5h.01M8.5 9.5h.01M5 14.5h5"></path><rect x="17" y="6" width="5" height="12" rx="2.5"></rect><line x1="19.5" y1="6" x2="19.5" y2="10"></line></svg>
+      <button class="icon-btn" id="btnScanBleMouse" disabled onclick="toggleBleMouseModal(event)" title="Scan & Bind Mouse or Keyboard" style="opacity: 0.4; cursor: not-allowed;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="12" height="12" rx="2"></rect><path d="M5 9.5h.01M8.5 9.5h.01M5 14.5h5"></path><rect x="17" y="6" width="5" height="12" rx="2.5"></rect><line x1="19.5" y1="6" x2="19.5" y2="10"></line></svg>
       </button>
 
       <!-- Load Configuration from ESP32 Button (Disabled when disconnected) -->
@@ -497,34 +508,28 @@
       </button>
 
       <!-- Save to ESP32 Flash Button -->
-      <button class="icon-btn icon-btn-primary" id="btnSyncESP32" disabled title="Save to ESP32 Flash" style="opacity: 0.4; cursor: not-allowed;">
+      <button class="icon-btn icon-btn-primary" id="btnSyncESP32" disabled title="Save configuration to ESP32" style="opacity: 0.4; cursor: not-allowed;">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
       </button>
 
       <!-- Backup Layout JSON to Device Button -->
-      <button class="icon-btn" id="btnBackupJSON" title="Backup JSON to Device (PC / Mac / Android / iOS)">
+      <button class="icon-btn" id="btnBackupJSON" title="Backup JSON to Device">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
       </button>
 
       <!-- Restore Layout JSON from Device File Button -->
-      <button class="icon-btn" id="btnRestoreJSON" title="Restore JSON from Device File">
+      <button class="icon-btn" id="btnRestoreJSON" title="Restore JSON from Device">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
       </button>
 
-      <!-- Dump Flash Diagnostic Button -->
-      <button class="icon-btn" id="btnDumpFlash" title="Dump Flash NVS Diagnostic (Print to Console)">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-      </button>
-
-      <!-- Settings Modal Button (Material Gear Icon) -->
+      <!-- Settings Modal Button -->
       <button class="icon-btn" id="btnOpenSettings" onclick="openSettingsModal()" title="Settings">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
       </button>
 
-      <!-- Session Logs Modal Button (Material Design Style) -->
-      <button class="icon-btn" id="btnOpenLogs" onclick="openLogsModal()" title="Session Logs" style="width: auto; padding: 0 8px; gap: 5px; font-size: 11px; font-weight: 600;">
+      <!-- Session Logs Modal Button -->
+      <button class="icon-btn" id="btnOpenLogs" onclick="openLogsModal()" title="Logs">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
-        <span>Logs</span>
       </button>
       
       <!-- Hidden Native File Input for Cross-Platform Restore -->
@@ -544,13 +549,13 @@
 
       <!-- Detect Connected Displays Button -->
       <button class="icon-btn" id="btnAutoDetect" title="Detect Connected Displays (OS)">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
       </button>
 
       <!-- Material Icon Button: Add Preset Screen Popover -->
       <div style="position: relative; display: inline-block;">
         <button class="icon-btn" id="btnPresetDropdown" onclick="togglePresetMenu(event)" title="Add Screen Preset">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line><line x1="12" y1="7" x2="12" y2="13"></line><line x1="9" y1="10" x2="15" y2="10"></line></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line><line x1="12" y1="7" x2="12" y2="13"></line><line x1="9" y1="10" x2="15" y2="10"></line></svg>
         </button>
 
         <!-- Floating Presets Dropdown Menu -->
@@ -563,14 +568,14 @@
 
       <!-- Material Icon Button: KVM Clients Popover -->
       <div style="position: relative; display: inline-block;">
-        <button class="icon-btn" id="btnClientsDropdown" onclick="toggleClientsMenu(event)" title="KVM Clients (MAC)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+        <button class="icon-btn" id="btnClientsDropdown" onclick="toggleClientsMenu(event)" title="Clients (MAC)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
         </button>
 
         <!-- Floating Clients Dropdown Menu -->
         <div id="clientsMenu" onclick="event.stopPropagation()" style="display: none; position: absolute; top: 34px; left: 0; background: #0f172a; border: 1px solid var(--border-color); box-shadow: 0 10px 25px -5px rgba(0,0,0,0.5); border-radius: 8px; width: 360px; max-width: calc(100vw - 20px); max-height: 340px; overflow: hidden; z-index: 10000; padding: 6px;">
           <div style="font-size: 11px; font-weight: 700; color: var(--primary); padding: 4px 6px; border-bottom: 1px solid var(--border-color); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center;">
-            <span>KVM Clients</span>
+            <span>Clients (MAC)</span>
             <div style="display: flex; align-items: center; gap: 4px;">
               <button class="icon-btn" id="btnAddClient" onclick="addInlineClient()" title="Add Client" style="width: 22px; height: 22px;">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
@@ -586,23 +591,23 @@
 
       <!-- Material Icon Buttons (Clean Muted Monochrome) -->
       <button class="icon-btn" onclick="addBlankLayout()" title="Add New Layout">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
       </button>
       
       <button class="icon-btn" onclick="duplicateCurrentLayout()" title="Duplicate Active Layout">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
       </button>
 
       <button class="icon-btn" onclick="startInlineLayoutRename()" title="Rename Active Layout">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
       </button>
 
       <button class="icon-btn icon-btn-danger" onclick="deleteCurrentLayout()" title="Delete Active Layout">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
       </button>
 
       <button class="icon-btn icon-btn-danger" onclick="clearScreens()" title="Clear Active Layout Screens">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
       </button>
 
       <div style="width: 1px; height: 18px; background: var(--border-color); margin: 0 2px;"></div>
@@ -778,6 +783,23 @@
         </div>
       </div>
 
+      <!-- Lock Key Setting Card -->
+      <div style="background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
+        <div style="font-size: 11px; font-weight: 700; color: #f8fafc; margin-bottom: 8px;">
+          Lock Key
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 7px;">
+          <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #cbd5e1; cursor: pointer;">
+            <input type="radio" name="lockMode" value="0" id="lockModeAll" class="custom-radio-input" checked>
+            <span>1x Lock — lock all PCs</span>
+          </label>
+          <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #cbd5e1; cursor: pointer;">
+            <input type="radio" name="lockMode" value="1" id="lockModeActiveDoubleAll" class="custom-radio-input">
+            <span>1x Lock — active PC, 2x fast — all PCs</span>
+          </label>
+        </div>
+      </div>
+
       <!-- Text Converter Setting Card -->
       <div style="background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
         <div style="font-size: 11px; font-weight: 700; color: #f8fafc; margin-bottom: 8px;">
@@ -787,6 +809,44 @@
           <input type="checkbox" id="textConvCheck" class="custom-checkbox-input" checked>
           <span>Shift + Backspace shortcut for QWERTY keyboards</span>
         </label>
+      </div>
+
+      <!-- Foreign Boundless Setting Card -->
+      <div style="background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
+        <div style="font-size: 11px; font-weight: 700; color: #f8fafc; margin-bottom: 8px;">
+          Foreign Boundless
+        </div>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #cbd5e1; cursor: pointer;">
+          <input type="checkbox" id="foreignKeepAliveCheck" class="custom-checkbox-input">
+          <span>Keep-Alive for foreign USB PC when idle (60s)</span>
+        </label>
+      </div>
+
+      <!-- Session Logging Setting Card -->
+      <div style="background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
+        <div style="font-size: 11px; font-weight: 700; color: #f8fafc; margin-bottom: 8px;">
+          Session Logging
+        </div>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #cbd5e1; cursor: pointer;">
+          <input type="checkbox" id="littleFsLogCheck" class="custom-checkbox-input" checked>
+          <span>Save session logs to ESP32 Flash</span>
+        </label>
+      </div>
+
+      <!-- Device Name Setting Card -->
+      <div style="background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
+        <div style="font-size: 11px; font-weight: 700; color: #f8fafc; margin-bottom: 4px;">
+          Device Name
+        </div>
+        <div style="font-size: 10px; color: #94a3b8; margin-bottom: 8px;">
+          Bluetooth &amp; USB name prefix is fixed to "esp " (A-Z, a-z, 0-9, max 14 chars)
+        </div>
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <span style="font-family: monospace; font-size: 12px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px; padding: 5px 8px;">esp</span>
+          <input type="text" id="deviceNameSuffixInput" maxlength="14" placeholder="test" autocomplete="off" spellcheck="false"
+            oninput="this.value = this.value.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14)"
+            style="flex: 1; background: rgba(15, 23, 42, 0.9); border: 1px solid var(--border-color); border-radius: 6px; color: #f8fafc; font-family: monospace; font-size: 12px; padding: 5px 8px; outline: none;">
+        </div>
       </div>
     </div>
 
@@ -1274,9 +1334,8 @@
     }
 
     function getOSName(val) {
-      const num = Number(val);
-      if (num === OS_MACOS) return 'MACOS';
-      if (num === OS_ANDROID) return 'ANDROID';
+      if (val === OS_MACOS) return 'MACOS';
+      if (val === OS_ANDROID) return 'ANDROID';
       return 'WINDOWS';    // 0 = WINDOWS
     }
 
@@ -1295,7 +1354,7 @@
 
     function cycleScreenOS(screen) {
       if (!screen) return;
-      const curOS = screen.os !== undefined ? Number(screen.os) : OS_WINDOWS;
+      const curOS = screen.os ?? OS_WINDOWS;
       let nextOS = OS_WINDOWS;
       if (curOS === OS_WINDOWS) nextOS = OS_MACOS;
       else if (curOS === OS_MACOS) nextOS = OS_ANDROID;
@@ -1978,10 +2037,10 @@
           layouts: [{ id: 1, name: 'Default Layout', screens: [] }]
         };
       }
-      let layout = layoutsData.layouts.find(l => Number(l.id) === Number(layoutsData.activeLayoutId));
+      let layout = layoutsData.layouts.find(l => l.id === layoutsData.activeLayoutId);
       if (!layout) {
         layout = layoutsData.layouts[0];
-        layoutsData.activeLayoutId = Number(layout.id) || 1;
+        layoutsData.activeLayoutId = layout.id || 1;
       }
       return layout;
     }
@@ -2018,14 +2077,14 @@
         const opt = document.createElement('option');
         opt.value = l.id;
         opt.textContent = `${l.name} (${l.screens.length})`;
-        if (Number(l.id) === Number(layoutsData.activeLayoutId)) opt.selected = true;
+        if (l.id === layoutsData.activeLayoutId) opt.selected = true;
         select.appendChild(opt);
       });
     }
 
     function switchLayout(layoutId) {
       const numId = Number(layoutId) || 1;
-      if (Number(layoutsData.activeLayoutId) === numId) return;
+      if (layoutsData.activeLayoutId === numId) return;
       layoutsData.activeLayoutId = numId;
       syncScreensReference();
       selectedScreen = null;
@@ -2037,7 +2096,7 @@
     }
 
     function addBlankLayout() {
-      const nextId = (layoutsData.layouts.length > 0) ? Math.max(...layoutsData.layouts.map(l => Number(l.id) || 0)) + 1 : 1;
+      const nextId = (layoutsData.layouts.length > 0) ? Math.max(...layoutsData.layouts.map(l => l.id || 0)) + 1 : 1;
       const count = layoutsData.layouts.length + 1;
       const name = prompt('Enter a name for the new layout:', `Layout ${count}`);
       if (name === null) return;
@@ -2060,7 +2119,7 @@
 
     function duplicateCurrentLayout() {
       const active = getActiveLayout();
-      const nextId = (layoutsData.layouts.length > 0) ? Math.max(...layoutsData.layouts.map(l => Number(l.id) || 0)) + 1 : 1;
+      const nextId = (layoutsData.layouts.length > 0) ? Math.max(...layoutsData.layouts.map(l => l.id || 0)) + 1 : 1;
       const newLayout = {
         id: nextId,
         name: `${active.name} (Copy)`,
@@ -2137,8 +2196,8 @@
       const active = getActiveLayout();
       if (!confirm(`Are you sure you want to delete layout "${active.name}"?`)) return;
 
-      layoutsData.layouts = layoutsData.layouts.filter(l => Number(l.id) !== Number(active.id));
-      layoutsData.activeLayoutId = Number(layoutsData.layouts[0].id) || 1;
+      layoutsData.layouts = layoutsData.layouts.filter(l => l.id !== active.id);
+      layoutsData.activeLayoutId = layoutsData.layouts[0].id || 1;
       syncScreensReference();
       selectedScreen = null;
       snapGuides = [];
@@ -2634,10 +2693,10 @@
           width: s.width || 1920,
           height: s.height || 1080,
           scale: s.scale || 100,
-          os: s.os !== undefined ? Number(s.os) : 0,
+          os: s.os ?? 0,
           mac: s.mac || '',
           isPrimary: !!s.isPrimary,
-          keepAlive: s.keepAlive !== undefined ? Number(s.keepAlive) : 0,
+          keepAlive: s.keepAlive ? 1 : 0,
           relX: (s.layoutX !== undefined ? s.layoutX : (s.x || 0)) - minX,
           relY: (s.layoutY !== undefined ? s.layoutY : (s.y || 0)) - minY,
           isDetected: !!s.isDetected
@@ -2974,9 +3033,9 @@
         const badgeY = s.y + sh - 14;
 
         if (isPrimaryScreen) {
-          const osVal = s.os !== undefined ? Number(s.os) : 0;
+          const osVal = s.os ?? 0;
           const osName = getOSName(osVal);
-          const osText = `OS: ${osName}`;
+          const osText = osName;
           ctx.font = '600 11px "JetBrains Mono", monospace';
           const osW = Math.ceil(ctx.measureText(osText).width);
 
@@ -3090,10 +3149,14 @@
       const scale = 0.12;
 
       const config = {
-        activeLayoutId: Number(layoutsData.activeLayoutId) || 1,
+        activeLayoutId: layoutsData.activeLayoutId || 1,
         edgeTrans: layoutsData.edgeTrans || '',
         langSwitch: layoutsData.langSwitch ?? 0,
         textConv: layoutsData.textConv ?? 1,
+        usbKA: layoutsData.usbKA ?? 0,
+        log: layoutsData.log ?? 1,
+        name: sanitizeDeviceNameSuffix(layoutsData.name),
+        lock: layoutsData.lock ?? 0,
         layouts: layoutsData.layouts.map(l => {
           const sorted = [...l.screens].sort((a, b) => (a.layoutX !== undefined ? a.layoutX : a.x) - (b.layoutX !== undefined ? b.layoutX : b.x) || (b.layoutY !== undefined ? b.layoutY : b.y) - (a.layoutY !== undefined ? a.layoutY : a.y));
 
@@ -3110,7 +3173,7 @@
           });
 
           return {
-            id: Number(l.id) || 1,
+            id: l.id || 1,
             name: l.name,
             screens: sorted.map((s, index) => {
               const isDetected = !!s.isDetected;
@@ -3137,9 +3200,9 @@
                 width: s.width,
                 height: s.height,
                 scale: s.scale || 100,
-                os: (s.os !== undefined ? Number(s.os) : 0),
-                isDetected: isDetected,
-                isPrimary: isPrimaryVal,
+                os: s.os ?? 0,
+                isDetected: isDetected ? 1 : 0,
+                isPrimary: isPrimaryVal ? 1 : 0,
                 keepAlive: s.keepAlive ? 1 : 0
               };
             })
@@ -3147,7 +3210,7 @@
         })
       };
 
-      config.clients = kvmClients.map(c => ({ mac: c.mac, name: c.name, connected: c.connected || false }));
+      config.clients = kvmClients.map(c => ({ mac: c.mac, name: c.name, connected: c.connected ? 1 : 0 }));
       if (boundTargetMouseMac) {
         config.mouseMac = boundTargetMouseMac;
         config.mouseName = boundTargetMouseName || 'BLE Mouse';
@@ -3448,6 +3511,12 @@
         }
       });
 
+      if (hoveringScale) {
+        canvas.title = 'Display scaling (DPI) of this screen';
+      } else {
+        canvas.removeAttribute('title');
+      }
+
       if (hoveringDelete || hoveringName || hoveringBtIcon || hoveringOs || hoveringScale || hoveringKeepAlive) {
         canvas.style.cursor = 'pointer';
       } else if (hoveringResize || isResizing) {
@@ -3700,9 +3769,25 @@
       canvas.addEventListener('touchend', (e) => handleTouch(e, 'mouseup'), { passive: false });
     }
 
-    document.getElementById('btnSyncESP32').addEventListener('click', async () => {
-      await saveESP32Config(currentConfigJSON);
+    document.getElementById('btnSyncESP32').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (btn.classList.contains('saving')) return;
+      btn.classList.add('saving');
+      btn.disabled = true;
+      try {
+        await saveESP32Config(currentConfigJSON);
+      } finally {
+        btn.classList.remove('saving');
+        btn.disabled = (activeConnectionType === 'none');
+      }
     });
+
+    function setLoadButtonBusy(busy) {
+      const btn = document.getElementById('btnLoadESP32');
+      if (!btn) return;
+      btn.classList.toggle('saving', busy);
+      btn.disabled = busy || (activeConnectionType === 'none');
+    }
 
     // Load configuration from ESP32 Button handler
     document.getElementById('btnLoadESP32').addEventListener('click', async () => {
@@ -3710,6 +3795,14 @@
         showToast('ESP32 is not connected! Please connect via USB or Bluetooth first.', 'error', 3500);
         return;
       }
+      if (document.getElementById('btnLoadESP32').classList.contains('saving')) return;
+      setLoadButtonBusy(true);
+      setTimeout(() => {
+        if (!configReceivedSuccessfully) {
+          showToast('No configuration received from ESP32 (timeout).', 'error', 3500);
+        }
+        setLoadButtonBusy(false);
+      }, 10000);
       console.log(`[LOAD CONFIG LOG] Requesting unified GET_CONFIG over ${activeConnectionType.toUpperCase()}...`);
       clearScreens();
       kvmClients = [];
@@ -3726,17 +3819,6 @@
           }
         }, 5000);
       }
-    });
-
-    // Dump Flash Diagnostic Button handler
-    document.getElementById('btnDumpFlash').addEventListener('click', async () => {
-      if (activeConnectionType === 'none') {
-        showToast('ESP32 is not connected! Please connect via USB or Bluetooth first.', 'error', 3500);
-        return;
-      }
-      console.log(`[DUMP FLASH LOG] Requesting DUMP_FLASH over ${activeConnectionType.toUpperCase()}...`);
-      await sendESP32Command('DUMP_FLASH\n');
-      showToast('DUMP_FLASH request sent! Open browser console (F12) or Serial Monitor to view Flash NVS contents.', 'info', 4000);
     });
 
     // Backup Layout JSON to local device file (Using native Save File Picker with kvm_config.json)
@@ -3838,18 +3920,22 @@
         if (doc.layouts && Array.isArray(doc.layouts)) {
           layoutsArr = doc.layouts;
         } else if (Array.isArray(doc)) {
-          layoutsArr = [{ id: 'layout_1', name: 'Default Layout', screens: doc }];
+          layoutsArr = [{ id: 1, name: 'Default Layout', screens: doc }];
         } else {
           return;
         }
 
         layoutsData = {
-          activeLayoutId: (typeof doc.activeLayoutId === 'number') ? doc.activeLayoutId : (parseInt(doc.activeLayoutId, 10) || (layoutsArr[0] ? (Number(layoutsArr[0].id) || 1) : 1)),
+          activeLayoutId: doc.activeLayoutId || (layoutsArr[0] ? layoutsArr[0].id : 1) || 1,
           edgeTrans: doc.edgeTrans || '',
           langSwitch: doc.langSwitch ?? 0,
           textConv: doc.textConv ?? 1,
+          usbKA: doc.usbKA ?? 0,
+          log: doc.log ?? 1,
+          name: sanitizeDeviceNameSuffix(doc.name),
+          lock: doc.lock ?? 0,
           layouts: layoutsArr.map((l, lIdx) => ({
-            id: (typeof l.id === 'number') ? l.id : (parseInt(l.id, 10) || (lIdx + 1)),
+            id: l.id || (lIdx + 1),
             name: l.name || ('Layout ' + (lIdx + 1)),
             screens: (l.screens || []).map((s, sIdx) => {
               const posX = (s.x !== undefined) ? s.x : (s.layoutX !== undefined ? s.layoutX : 0);
@@ -3857,7 +3943,7 @@
               const group = s.group || 'manual';
 
               return {
-                id: (typeof s.id === 'number') ? s.id : (parseInt(s.id, 10) || (sIdx + 1)),
+                id: s.id || (sIdx + 1),
                 name: s.name || ('Monitor #' + (sIdx + 1)),
                 group: group,
                 groupName: s.groupName || 'Manual Group',
@@ -3869,18 +3955,18 @@
                 width: s.width || 1920,
                 height: s.height || 1080,
                 scale: s.scale || 100,
-                os: (s.os !== undefined ? Number(s.os) : 0),
+                os: s.os ?? 0,
                 color: s.color || getGroupColor(group),
-                isDetected: !!s.isDetected,
-                isPrimary: !!s.isPrimary,
-                keepAlive: (s.keepAlive !== undefined) ? Number(s.keepAlive) : 0
+                isDetected: s.isDetected ? 1 : 0,
+                isPrimary: s.isPrimary ? 1 : 0,
+                keepAlive: s.keepAlive ? 1 : 0
               };
             })
           }))
         };
 
         if (doc.clients && Array.isArray(doc.clients)) {
-          kvmClients = doc.clients;
+          kvmClients = doc.clients.map(c => ({ mac: c.mac, name: c.name, connected: c.connected ? 1 : 0 }));
         }
 
         if (doc.mouseMac || doc.boundMouseMac) {
@@ -3895,7 +3981,10 @@
         renderClientsList();
         draw();
         configReceivedSuccessfully = true;
-        console.log(`[PARSED CONFIG LOG] Restored explicit layout (${screens.length} screens across ${layoutsData.layouts.length} layouts):`, layoutsData);
+        if (document.getElementById('btnLoadESP32').classList.contains('saving')) {
+          showToast('Configuration loaded from ESP32!', 'success', 2500);
+        }
+        setLoadButtonBusy(false);        console.log(`[PARSED CONFIG LOG] Restored explicit layout (${screens.length} screens across ${layoutsData.layouts.length} layouts):`, layoutsData);
       } catch(e) {
         console.warn('Failed to parse CONFIG response:', e);
         if (activeConnectionType === 'bluetooth' && !window.isRetryingConfig) {
@@ -4055,6 +4144,11 @@
         updateConnectionUI('bluetooth');
       } else if (line.startsWith('PONG') || line.startsWith('OK_DISCONNECTED')) {
         // Heartbeat or disconnect acknowledgement
+      } else if (line.startsWith('ERROR_WEB_DISABLED')) {
+        console.warn(`[${source} WEB SERVICE OFF]:`, line);
+        updateConnectionUI('none');
+        disconnectAllChannels();
+        showToast('Web Service Mode is OFF on ESP32! Hold BOOT button for 2 seconds (purple LED), then click Connect.', 'warning', 4500);
       } else if (line.startsWith('ERROR_UNAUTHORIZED') || line.startsWith('ERROR_AUTH')) {
         console.warn(`[${source} AUTH ERROR] Authentication failed on ESP32:`, line);
         updateConnectionUI('none');
@@ -4154,6 +4248,11 @@
       openAuthModal(nonce);
     }
 
+    function sanitizeDeviceNameSuffix(raw) {
+      const cleaned = String(raw ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 14);
+      return cleaned.length > 0 ? cleaned : 'test';
+    }
+
     function openSettingsModal() {
       const modal = document.getElementById('settingsModal');
       const backdrop = document.getElementById('settingsModalBackdrop');
@@ -4163,7 +4262,7 @@
       if (freeRadio) freeRadio.checked = (transitionVal !== 'c');
       if (ctrlRadio) ctrlRadio.checked = (transitionVal === 'c');
 
-      const lsVal = Number(layoutsData.langSwitch) || 0;
+      const lsVal = layoutsData.langSwitch || 0;
       const ctrlShiftRadio = document.getElementById('langSwitchCtrlShift');
       const altShiftRadio = document.getElementById('langSwitchAltShift');
       if (ctrlShiftRadio) ctrlShiftRadio.checked = (lsVal !== 1);
@@ -4171,6 +4270,21 @@
 
       const textConvCheck = document.getElementById('textConvCheck');
       if (textConvCheck) textConvCheck.checked = (layoutsData.textConv !== 0);
+
+      const foreignKaCheck = document.getElementById('foreignKeepAliveCheck');
+      if (foreignKaCheck) foreignKaCheck.checked = (layoutsData.usbKA === 1);
+
+      const littleFsLogCheck = document.getElementById('littleFsLogCheck');
+      if (littleFsLogCheck) littleFsLogCheck.checked = (layoutsData.log !== 0);
+
+      const devNameInput = document.getElementById('deviceNameSuffixInput');
+      if (devNameInput) devNameInput.value = sanitizeDeviceNameSuffix(layoutsData.name);
+
+      const lockModeVal = (layoutsData.lock === 1) ? 1 : 0;
+      const lockAllRadio = document.getElementById('lockModeAll');
+      const lockActiveRadio = document.getElementById('lockModeActiveDoubleAll');
+      if (lockAllRadio) lockAllRadio.checked = (lockModeVal === 0);
+      if (lockActiveRadio) lockActiveRadio.checked = (lockModeVal === 1);
 
       if (modal) modal.style.display = 'block';
       if (backdrop) backdrop.style.display = 'block';
@@ -4193,10 +4307,26 @@
       const textConvCheck = document.getElementById('textConvCheck');
       const tcVal = (textConvCheck && textConvCheck.checked) ? 1 : 0;
 
+      const foreignKaCheck = document.getElementById('foreignKeepAliveCheck');
+      const fkaVal = (foreignKaCheck && foreignKaCheck.checked) ? 1 : 0;
+
+      const littleFsLogCheck = document.getElementById('littleFsLogCheck');
+      const logVal = (littleFsLogCheck && littleFsLogCheck.checked) ? 1 : 0;
+
+      const devNameInput = document.getElementById('deviceNameSuffixInput');
+      const devNameVal = sanitizeDeviceNameSuffix(devNameInput ? devNameInput.value : 'test');
+
+      const lockRadio = document.querySelector('input[name="lockMode"]:checked');
+      const lockVal = lockRadio ? Number(lockRadio.value) : 0;
+
       if (layoutsData) {
         layoutsData.edgeTrans = etVal;
         layoutsData.langSwitch = lsVal;
         layoutsData.textConv = tcVal;
+        layoutsData.usbKA = fkaVal;
+        layoutsData.log = logVal;
+        layoutsData.name = devNameVal;
+        layoutsData.lock = lockVal;
       }
       updateJSON();
       saveProjectState();
@@ -4683,11 +4813,11 @@
 
     async function requestLiveStatusDump() {
       if (activeConnectionType === 'none') return;
-      await sendESP32Command('DUMP_FLASH\n');
+      await sendESP32Command('DUMP\n');
     }
 
     function formatLogBytes(bytes) {
-      const b = Number(bytes) || 0;
+      const b = bytes || 0;
       if (b < 1024) return b + ' B';
       return (b / 1024).toFixed(1) + ' KB';
     }
@@ -4825,7 +4955,7 @@
         if (logDownloadState.active) {
           abortLogDownload('Download timed out', true);
         }
-      }, 10000);
+      }, 15000);
     }
 
     function abortLogDownload(reason, notifyUser = false) {
@@ -4898,6 +5028,11 @@
         logDownloadState.watchdogTimer = null;
       }
 
+      if (logDownloadState.totalBytes > 0 && logDownloadState.receivedBytes < logDownloadState.totalBytes) {
+        abortLogDownload(`Incomplete transfer (${logDownloadState.receivedBytes}/${logDownloadState.totalBytes} B)`, true);
+        return;
+      }
+
       const finalName = fnameArg || logDownloadState.filename || 'log.txt';
       const combined = new Uint8Array(logDownloadState.receivedBytes);
       let offset = 0;
@@ -4950,7 +5085,8 @@
       const chunkStr = bleUtf8Decoder.decode(e.target.value, { stream: true });
       
       // If a new response header arrives over BLE while buffer holds un-terminated old data, flush the stale buffer!
-      if (!logDownloadState.active && !bleLiveStreamActive && bleNotifyBuffer.length > 0 && (chunkStr.startsWith('CONFIG ') || chunkStr.startsWith('MICE ') || chunkStr.startsWith('OK_') || chunkStr.startsWith('TARGET_'))) {
+      if (bleNotifyBuffer.length > 0 && (chunkStr.startsWith('ERROR_WEB_DISABLED') ||
+          (!logDownloadState.active && !bleLiveStreamActive && (chunkStr.startsWith('CONFIG ') || chunkStr.startsWith('MICE ') || chunkStr.startsWith('OK_') || chunkStr.startsWith('TARGET_'))))) {
         console.warn('[BLE NOTIFY FLUSH] Flushed un-terminated stale buffer:', bleNotifyBuffer.length, 'chars');
         bleNotifyBuffer = '';
       }
@@ -5257,7 +5393,7 @@
           const device = await navigator.bluetooth.requestDevice({
             filters: [
               { services: [CONFIG_SERVICE_UUID] },
-              { name: 'esp' }
+              { namePrefix: 'esp' }
             ],
             optionalServices: [CONFIG_SERVICE_UUID]
           });

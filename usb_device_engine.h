@@ -17,6 +17,7 @@ int usb_device_get_detected_os();
 String usb_device_get_bound_mac();
 void usb_device_set_bound_mac(const String& mac);
 void usb_device_clear_bound_mac();
+void usb_device_unbind_to_foreign();
 void usb_device_check_detection();
 void usb_device_on_ble_connect(const String& mac, int os);
 void usb_device_on_ble_led_report(const String& mac, uint8_t leds);
@@ -41,6 +42,7 @@ inline int usb_device_get_detected_os() { return 0; }
 inline String usb_device_get_bound_mac() { return ""; }
 inline void usb_device_set_bound_mac(const String& mac) {}
 inline void usb_device_clear_bound_mac() {}
+inline void usb_device_unbind_to_foreign() {}
 inline void usb_device_check_detection() {}
 inline void usb_device_on_ble_connect(const String& mac, int os) {}
 inline void usb_device_on_ble_led_report(const String& mac, uint8_t leds) {}

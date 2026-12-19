@@ -1,4 +1,5 @@
 #include "cursor_engine.h"
+#include "ble_server.h"
 #include "keyboard_engine.h"
 #include "logi_bolt.h"
 #include "usb_manager.h"
@@ -586,7 +587,12 @@ void sendAbsoluteCoordinates(uint16_t connHandle, int monIndex, long targetGloba
 // --- Boot Center Calibration Wrapper ---
 void calibrateFirstConnectedPcToCenter(String targetMac) {
     uint16_t connHandle = getTargetConnHandle(targetMac);
-    if (connHandle == BLE_HS_CONN_HANDLE_NONE) return;
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE) {
+        isCalibrated = false;
+        firstConnectedPcMac = "";
+        scheduleBootCalibration();
+        return;
+    }
 
     int firstMatchIdx = -1;
     currentMonitorIndex = 0;
@@ -657,23 +663,23 @@ void onBleClientHidSubscribed(const String &mac, NimBLECharacteristic *pChar) {
         UsbProbeTaskArgs* args = new UsbProbeTaskArgs{mac, clientOs};
         xTaskCreate([](void* param) {
             UsbProbeTaskArgs* a = (UsbProbeTaskArgs*)param;
-            vTaskDelay(pdMS_TO_TICKS(300)); // Wait for OS Keyboard LED output handler to settle
+            vTaskDelay(pdMS_TO_TICKS(1100)); // Wait for Windows HidBthLe Keyboard LED output pipe (~700-1050ms) to settle
             usb_device_on_ble_connect(a->mac, a->os);
             delete a;
             vTaskDelete(NULL);
         }, "usbProbeDelay", 3072, args, 1, NULL);
     }
 
-    // Rule: The first connected PC gets calibrated
-    if (!isCalibrated) {
-        if (firstConnectedPcMac.length() == 0 && isMacInActiveLayout(mac)) {
+    // Rule: The first HID-subscribed active-layout PC gets calibrated immediately (never block behind an unsubscribed link!)
+    if (!isCalibrated && isMacInActiveLayout(mac)) {
+        if (firstConnectedPcMac.length() == 0 || getTargetConnHandle(firstConnectedPcMac) == BLE_HS_CONN_HANDLE_NONE) {
             firstConnectedPcMac = mac;
         }
 
         if (firstConnectedPcMac.equals(mac)) {
             bool isMouseActive = mouseConnected || logi_bolt_is_mouse_connected();
             if (isMouseActive && monitorCount > 0) {
-                logPrint("[BLE HID] First PC %s subscribed to %s! Waiting 1200ms for link & OS driver to settle...",
+                logPrint("[BLE HID] First ready PC %s subscribed to %s! Waiting 1200ms for link & OS driver to settle...",
                          mac.c_str(), (clientOs == OS_MAC ? "Digitizer (Mac)" : "Abs Pointer (Win)"));
                 isCalibrated = true;
                 if (bootCalibTaskHandle != NULL) {
@@ -689,7 +695,7 @@ void onBleClientHidSubscribed(const String &mac, NimBLECharacteristic *pChar) {
                     vTaskDelete(NULL);
                 }, "bootCalibTask", 4096, new String(mac), 1, &bootCalibTaskHandle);
             } else {
-                logPrint("[BLE HID] First PC %s subscribed to HID, waiting for mouse before calibration.", mac.c_str());
+                logPrint("[BLE HID] First ready PC %s subscribed to HID, waiting for mouse before calibration.", mac.c_str());
             }
         }
     }
@@ -699,11 +705,23 @@ void scheduleBootCalibration() {
     bool isMouseActive = mouseConnected || logi_bolt_is_mouse_connected();
     if (monitorCount == 0 || !isMouseActive || isCalibrated) return;
 
-    if (firstConnectedPcMac.length() == 0) {
+    // Prefer an already HID-ready layout PC (USB-C bound or BLE active + hidSubscribed)
+    if (firstConnectedPcMac.length() == 0 || getTargetConnHandle(firstConnectedPcMac) == BLE_HS_CONN_HANDLE_NONE) {
+        String readyMac = "";
         if (usb_manager_is_pc_connected() && usb_device_get_bound_mac().length() > 0 &&
             isMacInActiveLayout(usb_device_get_bound_mac())) {
-            firstConnectedPcMac = usb_device_get_bound_mac();
+            readyMac = usb_device_get_bound_mac();
         } else {
+            for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+                if (kvmClients[i].active && kvmClients[i].hidSubscribed && isMacInActiveLayout(kvmClients[i].mac)) {
+                    readyMac = kvmClients[i].mac;
+                    break;
+                }
+            }
+        }
+        if (readyMac.length() > 0) {
+            firstConnectedPcMac = readyMac;
+        } else if (firstConnectedPcMac.length() == 0) {
             for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
                 if (kvmClients[i].active && isMacInActiveLayout(kvmClients[i].mac)) {
                     firstConnectedPcMac = kvmClients[i].mac;
@@ -722,18 +740,13 @@ void scheduleBootCalibration() {
     }
 
     // 2. BLE PC: verify client is subscribed to HID before attempting calibration
-    bool isSubscribed = false;
-    for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
-        if (kvmClients[i].active && kvmClients[i].mac.equals(firstConnectedPcMac)) {
-            if (kvmClients[i].hidSubscribed) {
-                isSubscribed = true;
-            }
-            break;
+    if (getTargetConnHandle(firstConnectedPcMac) == BLE_HS_CONN_HANDLE_NONE) {
+        static uint32_t s_lastDeferLogMs = 0;
+        uint32_t now = millis();
+        if (now - s_lastDeferLogMs >= 1000) {
+            s_lastDeferLogMs = now;
+            logPrint("[KVM ENGINE] PC %s not yet subscribed to HID. Waiting for HID subscription...", firstConnectedPcMac.c_str());
         }
-    }
-
-    if (!isSubscribed) {
-        logPrint("[KVM ENGINE] PC %s not yet subscribed to HID. Calibration deferred until onSubscribe.", firstConnectedPcMac.c_str());
         return;
     }
 
@@ -750,6 +763,82 @@ void scheduleBootCalibration() {
         bootCalibTaskHandle = NULL;
         vTaskDelete(NULL);
     }, "bootCalibTask", 4096, new String(firstConnectedPcMac), 1, &bootCalibTaskHandle);
+}
+
+void onLayoutConfigurationUpdated(const String& preferredMac) {
+    resetSubpixelAccumulators();
+    if (monitorCount <= 0) {
+        currentMonitorIndex = 0;
+        isCalibrated = false;
+        firstConnectedPcMac = "";
+        return;
+    }
+
+    // 1. Prefer the PC where the user is actively operating Web BLE (if in new layout & HID-ready),
+    // 2. Otherwise keep the PC where the cursor was prior to layout reload,
+    // 3. Otherwise pick the first HID-ready PC in the new layout.
+    String webMac = "";
+    uint16_t webConn = getWebClientConnHandle();
+    if (webConn != BLE_HS_CONN_HANDLE_NONE) {
+        for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+            if (kvmClients[i].active && kvmClients[i].conn_id == webConn) {
+                webMac = kvmClients[i].mac;
+                break;
+            }
+        }
+    }
+
+    String chosenMac = "";
+    if (webMac.length() > 0 && isMacInActiveLayout(webMac) && getTargetConnHandle(webMac) != BLE_HS_CONN_HANDLE_NONE) {
+        chosenMac = webMac;
+    } else if (preferredMac.length() > 0 && isMacInActiveLayout(preferredMac) && getTargetConnHandle(preferredMac) != BLE_HS_CONN_HANDLE_NONE) {
+        chosenMac = preferredMac;
+    } else {
+        for (int i = 0; i < monitorCount; i++) {
+            if (monitors[i].mac.length() > 0 && getTargetConnHandle(monitors[i].mac) != BLE_HS_CONN_HANDLE_NONE) {
+                chosenMac = monitors[i].mac;
+                break;
+            }
+        }
+    }
+
+    if (chosenMac.length() == 0) {
+        currentMonitorIndex = 0;
+        virtualX = monitors[0].x + (monitors[0].width / 2);
+        virtualY = monitors[0].y + (monitors[0].height / 2);
+        isCalibrated = false;
+        firstConnectedPcMac = "";
+        return;
+    }
+
+    int targetIdx = -1;
+    for (int i = 0; i < monitorCount; i++) {
+        if (monitors[i].mac.equals(chosenMac)) {
+            if (targetIdx == -1) targetIdx = i;
+            if (monitors[i].isPrimary) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+    if (targetIdx < 0) targetIdx = 0;
+
+    currentMonitorIndex = targetIdx;
+    MonitorConfig& mon = monitors[currentMonitorIndex];
+    virtualX = mon.x + (mon.width / 2);
+    virtualY = mon.y + (mon.height / 2);
+    firstConnectedPcMac = chosenMac;
+    isCalibrated = true;
+    s_wasBoundless = isBoundlessModeActive();
+
+    uint16_t connHandle = getTargetConnHandle(mon.mac);
+    if (connHandle != BLE_HS_CONN_HANDLE_NONE && !s_wasBoundless) {
+        sendAbsoluteCoordinates(connHandle, currentMonitorIndex, virtualX, virtualY, "LAYOUT SWITCH");
+    }
+    syncPhysicalKeyboardLedsForPc(mon.mac);
+    led_indicator_trigger_flash(mon.os, 300);
+    logPrint("[LAYOUT SWITCH] Centered cursor at (%ld, %ld) on Mon #%d (%s, PC: %s)",
+             virtualX, virtualY, mon.id, mon.name.c_str(), mon.mac.c_str());
 }
 
 /**
@@ -807,10 +896,316 @@ bool isPcSwitchAllowed(uint8_t mouseButtons) {
         : !isAnyKeyboardKeyPressed();
 }
 
+// =========================================================================================
+// macOS USB-C Right-Drag Geometric Gesture Recognizer
+//   - Counter-Clockwise Circle (↺): Bind USB-C (1000Hz) to LEFTMOST macOS PC in layout
+//   - Clockwise Circle         (↻): Bind USB-C (1000Hz) to RIGHTMOST macOS PC in layout
+//   - Horizontal Zigzag       (↔↔): Unbind USB-C back to Foreign Boundless mode
+// Auto-sends Esc (0x29) and waits 15ms before releasing Right Mouse Button so macOS
+// dismisses its right-mouse-down context menu without activating any menu item.
+// =========================================================================================
+enum MacUsbGestureType {
+    MAC_GESTURE_NONE = 0,
+    MAC_GESTURE_CCW_LEFT,
+    MAC_GESTURE_CW_RIGHT,
+    MAC_GESTURE_ZIGZAG_FOREIGN
+};
+
+static bool     s_gTracking       = false;
+static bool     s_gInvalidated    = false;
+static uint32_t s_gStartMs        = 0;
+static int32_t  s_gRelX           = 0;
+static int32_t  s_gRelY           = 0;
+static int32_t  s_gMinX           = 0;
+static int32_t  s_gMaxX           = 0;
+static int32_t  s_gMinY           = 0;
+static int32_t  s_gMaxY           = 0;
+static int32_t  s_gSegDx          = 0;
+static int32_t  s_gSegDy          = 0;
+static bool     s_gHasPrevTheta   = false;
+static float    s_gPrevTheta      = 0.0f;
+static float    s_gTotalAngle     = 0.0f;
+static float    s_gTotalAbsAngle  = 0.0f;
+static int32_t  s_gAnchorX        = 0;
+static int8_t   s_gHorizDir       = 0;
+static uint8_t  s_gHorizStrokes   = 0;
+
+static void resetMacUsbGestureState() {
+    s_gTracking      = false;
+    s_gInvalidated   = false;
+    s_gStartMs       = 0;
+    s_gRelX          = 0;
+    s_gRelY          = 0;
+    s_gMinX          = 0;
+    s_gMaxX          = 0;
+    s_gMinY          = 0;
+    s_gMaxY          = 0;
+    s_gSegDx         = 0;
+    s_gSegDy         = 0;
+    s_gHasPrevTheta  = false;
+    s_gPrevTheta     = 0.0f;
+    s_gTotalAngle    = 0.0f;
+    s_gTotalAbsAngle = 0.0f;
+    s_gAnchorX       = 0;
+    s_gHorizDir      = 0;
+    s_gHorizStrokes  = 0;
+}
+
+static bool isTargetingUsbMacNow() {
+    if (!usb_device_is_connected() || usb_device_get_detected_os() != OS_MAC) return false;
+    if (isForeignUsbOverrideActive()) return true;
+    if (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount) {
+        uint16_t curConn = getTargetConnHandle(monitors[currentMonitorIndex].mac);
+        if (curConn == CONN_HANDLE_USB_DEVICE) return true;
+        if (isBoundlessModeActive() && curConn == BLE_HS_CONN_HANDLE_NONE) {
+            for (int i = 0; i < monitorCount; i++) {
+                if (monitors[i].mac.length() > 0 && getTargetConnHandle(monitors[i].mac) == CONN_HANDLE_USB_DEVICE) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool processMacUsbRightDragGesture(uint8_t buttons, int16_t dx, int16_t dy) {
+    if (!isTargetingUsbMacNow()) {
+        if (s_gTracking || s_gInvalidated) resetMacUsbGestureState();
+        return false;
+    }
+
+    bool rightHeld = (buttons & 0x02) != 0;
+    bool otherHeld = (buttons & ~0x02) != 0;
+
+    if (otherHeld) {
+        // Any multi-button chord invalidates gesture tracking until all buttons are released
+        s_gInvalidated = true;
+        return false;
+    }
+
+    if (rightHeld) {
+        if (s_gInvalidated) return false;
+
+        if (!s_gTracking) {
+            resetMacUsbGestureState();
+            s_gTracking = true;
+            s_gStartMs  = millis();
+        }
+
+        s_gRelX += dx;
+        s_gRelY += dy;
+        if (s_gRelX < s_gMinX) s_gMinX = s_gRelX;
+        if (s_gRelX > s_gMaxX) s_gMaxX = s_gRelX;
+        if (s_gRelY < s_gMinY) s_gMinY = s_gRelY;
+        if (s_gRelY > s_gMaxY) s_gMaxY = s_gRelY;
+
+        // 1. Chord-resampled angular winding integration (~14px chord step)
+        s_gSegDx += dx;
+        s_gSegDy += dy;
+        if ((s_gSegDx * s_gSegDx + s_gSegDy * s_gSegDy) >= (14 * 14)) {
+            float theta = atan2f((float)s_gSegDy, (float)s_gSegDx);
+            if (s_gHasPrevTheta) {
+                float dTheta = theta - s_gPrevTheta;
+                while (dTheta >  3.14159265f) dTheta -= 6.28318530f;
+                while (dTheta <= -3.14159265f) dTheta += 6.28318530f;
+                s_gTotalAbsAngle += fabsf(dTheta);
+                if (fabsf(dTheta) <= 2.55f) {
+                    s_gTotalAngle += dTheta;
+                }
+            }
+            s_gPrevTheta    = theta;
+            s_gHasPrevTheta = true;
+            s_gSegDx        = 0;
+            s_gSegDy        = 0;
+        }
+
+        // 2. Horizontal Zigzag stroke counter (hysteresis 55px per horizontal leg)
+        const int32_t ZIGZAG_MIN_STROKE_PX = 55;
+        if (s_gHorizDir == 1 && s_gRelX > s_gAnchorX) {
+            s_gAnchorX = s_gRelX;
+        } else if (s_gHorizDir == -1 && s_gRelX < s_gAnchorX) {
+            s_gAnchorX = s_gRelX;
+        } else {
+            int32_t diffX = s_gRelX - s_gAnchorX;
+            if (diffX >= ZIGZAG_MIN_STROKE_PX && s_gHorizDir != 1) {
+                s_gHorizDir = 1;
+                if (s_gHorizStrokes < 250) s_gHorizStrokes++;
+                s_gAnchorX = s_gRelX;
+            } else if (diffX <= -ZIGZAG_MIN_STROKE_PX && s_gHorizDir != -1) {
+                s_gHorizDir = -1;
+                if (s_gHorizStrokes < 250) s_gHorizStrokes++;
+                s_gAnchorX = s_gRelX;
+            }
+        }
+        return false; // Let cursor move naturally on screen while user draws shape
+    }
+
+    // All buttons released: reset invalidation flag if no gesture was tracking
+    if (!s_gTracking) {
+        s_gInvalidated = false;
+        return false;
+    }
+
+    // Right Mouse Button just released -> fold final packet movement & flush remaining chord segment
+    if (dx != 0 || dy != 0) {
+        s_gRelX += dx;
+        s_gRelY += dy;
+        if (s_gRelX < s_gMinX) s_gMinX = s_gRelX;
+        if (s_gRelX > s_gMaxX) s_gMaxX = s_gRelX;
+        if (s_gRelY < s_gMinY) s_gMinY = s_gRelY;
+        if (s_gRelY > s_gMaxY) s_gMaxY = s_gRelY;
+        s_gSegDx += dx;
+        s_gSegDy += dy;
+    }
+    if (s_gHasPrevTheta && (s_gSegDx * s_gSegDx + s_gSegDy * s_gSegDy) >= (6 * 6)) {
+        float theta = atan2f((float)s_gSegDy, (float)s_gSegDx);
+        float dTheta = theta - s_gPrevTheta;
+        while (dTheta >  3.14159265f) dTheta -= 6.28318530f;
+        while (dTheta <= -3.14159265f) dTheta += 6.28318530f;
+        s_gTotalAbsAngle += fabsf(dTheta);
+        if (fabsf(dTheta) <= 2.55f) {
+            s_gTotalAngle += dTheta;
+        }
+    }
+
+    uint32_t elapsed = millis() - s_gStartMs;
+    int32_t bboxW = s_gMaxX - s_gMinX;
+    int32_t bboxH = s_gMaxY - s_gMinY;
+    float signedAngle = s_gTotalAngle;
+    float absAngle = s_gTotalAbsAngle;
+    uint8_t strokes = s_gHorizStrokes;
+    bool valid = !s_gInvalidated;
+    resetMacUsbGestureState();
+
+    if (!valid || elapsed < 100 || elapsed > 5000) {
+        return false;
+    }
+
+    MacUsbGestureType recognized = MAC_GESTURE_NONE;
+    float monotonicity = (absAngle > 0.01f) ? (fabsf(signedAngle) / absAngle) : 0.0f;
+
+    // Check Circle (↺ CCW < 0 | ↻ CW > 0): >= 270 deg (4.71 rad), 2D box >= 60x60, balanced aspect, consistent turn
+    if (bboxW >= 60 && bboxH >= 60 &&
+        bboxW <= (bboxH * 7) / 2 && bboxH <= (bboxW * 7) / 2 &&
+        fabsf(signedAngle) >= 4.71f && monotonicity >= 0.72f) {
+        recognized = (signedAngle < 0.0f) ? MAC_GESTURE_CCW_LEFT : MAC_GESTURE_CW_RIGHT;
+    }
+    // Check Horizontal Zigzag (↔↔): >= 4 horizontal strokes, wide horizontal shape, non-circular
+    else if (strokes >= 4 && bboxW >= 55 && (bboxW * 10 >= bboxH * 18) && fabsf(signedAngle) < 3.8f) {
+        recognized = MAC_GESTURE_ZIGZAG_FOREIGN;
+    }
+
+    if (recognized == MAC_GESTURE_NONE) {
+        return false; // Normal right-click / right-drag release
+    }
+
+    // 1. Dismiss macOS right-mouse-down context menu via Esc BEFORE releasing Right Mouse Button!
+    uint8_t escPress[8]   = { 0, 0, 0x29, 0, 0, 0, 0, 0 }; // HID Escape
+    uint8_t escRelease[8] = { 0, 0, 0,    0, 0, 0, 0, 0 };
+    usb_device_send_keyboard(escPress);
+    delay(12);
+    usb_device_send_keyboard(escRelease);
+    delay(15);
+    sendRelative12Bit(CONN_HANDLE_USB_DEVICE, 0, 0, 0, 0, 0); // Safe Right Mouse Button Up
+    delay(10);
+
+    // 2. Apply selected Mac binding or return to Foreign Boundless
+    if (recognized == MAC_GESTURE_ZIGZAG_FOREIGN) {
+        logPrint("[MAC GESTURE] Horizontal Zigzag (↔↔, %d strokes, %ldx%ld px) -> Returned USB-C to Foreign Boundless mode!",
+                 (int)strokes, (long)bboxW, (long)bboxH);
+        usb_device_unbind_to_foreign();
+        s_wasBoundless = true;
+        resetSubpixelAccumulators();
+        led_indicator_trigger_flash(OS_MAC, 300);
+        return true;
+    }
+
+    // Collect distinct macOS PCs in active layout sorted left-to-right (by primary monitor center X, then Y)
+    struct LayoutMacGroup {
+        String mac;
+        int primaryMonIdx;
+        long centerX;
+        long centerY;
+    };
+    LayoutMacGroup macGroups[MAX_SUPPORTED_KVM_CLIENTS];
+    int macGroupCount = 0;
+
+    for (int i = 0; i < monitorCount; i++) {
+        if (monitors[i].os != OS_MAC || monitors[i].mac.length() == 0 || monitors[i].mac.equals("USB")) continue;
+        int existing = -1;
+        for (int g = 0; g < macGroupCount; g++) {
+            if (macGroups[g].mac.equals(monitors[i].mac)) {
+                existing = g;
+                break;
+            }
+        }
+        if (existing == -1) {
+            if (macGroupCount < MAX_SUPPORTED_KVM_CLIENTS) {
+                macGroups[macGroupCount].mac = monitors[i].mac;
+                macGroups[macGroupCount].primaryMonIdx = i;
+                macGroups[macGroupCount].centerX = monitors[i].x + (monitors[i].width / 2);
+                macGroups[macGroupCount].centerY = monitors[i].y + (monitors[i].height / 2);
+                macGroupCount++;
+            }
+        } else if (monitors[i].isPrimary && !monitors[macGroups[existing].primaryMonIdx].isPrimary) {
+            macGroups[existing].primaryMonIdx = i;
+            macGroups[existing].centerX = monitors[i].x + (monitors[i].width / 2);
+            macGroups[existing].centerY = monitors[i].y + (monitors[i].height / 2);
+        }
+    }
+
+    for (int i = 0; i < macGroupCount - 1; i++) {
+        for (int j = i + 1; j < macGroupCount; j++) {
+            bool swapNeeded = (macGroups[j].centerX < macGroups[i].centerX) ||
+                              (macGroups[j].centerX == macGroups[i].centerX && macGroups[j].centerY < macGroups[i].centerY);
+            if (swapNeeded) {
+                LayoutMacGroup tmp = macGroups[i];
+                macGroups[i] = macGroups[j];
+                macGroups[j] = tmp;
+            }
+        }
+    }
+
+    float deg = signedAngle * (180.0f / 3.14159265f);
+    if (macGroupCount == 0) {
+        logPrint("[MAC GESTURE] %s circle (%.0f deg) recognized, but no macOS monitor exists in active layout! Staying in Foreign Boundless.",
+                 recognized == MAC_GESTURE_CCW_LEFT ? "CCW (↺)" : "CW (↻)", deg);
+        return true;
+    }
+
+    int chosenIdx = (recognized == MAC_GESTURE_CCW_LEFT) ? 0 : (macGroupCount - 1);
+    String chosenMac = macGroups[chosenIdx].mac;
+    int monIdx = macGroups[chosenIdx].primaryMonIdx;
+
+    usb_device_set_bound_mac(chosenMac);
+    currentMonitorIndex = monIdx;
+    isCalibrated = true;
+    virtualX = monitors[monIdx].x + (monitors[monIdx].width / 2);
+    virtualY = monitors[monIdx].y + (monitors[monIdx].height / 2);
+    s_wasBoundless = isBoundlessModeActive();
+    resetSubpixelAccumulators();
+    syncPhysicalKeyboardLedsForPc(chosenMac);
+    sendAbsoluteCoordinates(CONN_HANDLE_USB_DEVICE, currentMonitorIndex, virtualX, virtualY, "MAC GESTURE BIND");
+    led_indicator_trigger_flash(OS_MAC, 300);
+
+    String cliName = getKvmClientNameByMac(chosenMac);
+    logPrint("[MAC GESTURE] %s circle (%.0f deg, %ldx%ld px) -> Bound USB-C (1000Hz) to %s macOS PC '%s' [%s] (Mon #%d: %s)",
+             recognized == MAC_GESTURE_CCW_LEFT ? "CCW (↺)" : "CW (↻)",
+             deg, (long)bboxW, (long)bboxH,
+             recognized == MAC_GESTURE_CCW_LEFT ? "LEFT" : "RIGHT",
+             cliName.length() > 0 ? cliName.c_str() : "Mac",
+             chosenMac.c_str(), monitors[monIdx].id, monitors[monIdx].name.c_str());
+    return true;
+}
+
 void updateVirtualCursorAndSend(uint8_t buttons, int16_t dx, int16_t dy, int8_t scroll, int8_t hScroll) {
     g_lastUserActivityMs = millis();
     if (buttons != 0) {
         clearTextConverterHistory();
+    }
+
+    if (processMacUsbRightDragGesture(buttons, dx, dy)) {
+        return;
     }
 
     if (isBoundlessModeActive()) {
@@ -845,7 +1240,7 @@ void updateVirtualCursorAndSend(uint8_t buttons, int16_t dx, int16_t dy, int8_t 
             }
         } else {
             for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
-                if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE) {
+                if (kvmClients[i].active && kvmClients[i].hidSubscribed && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE) {
                     connHandle = kvmClients[i].conn_id;
                     break;
                 }
@@ -977,8 +1372,16 @@ void updateVirtualCursorAndSend(uint8_t buttons, int16_t dx, int16_t dy, int8_t 
                         sendHidReport(keyboardInputChar, connHandle, keyRelease, sizeof(keyRelease));
                     }
                     currentMonitorIndex = newMonitorIndex;
-                    logPrint("[PC SWITCH] Cursor saved at (%ld, %ld) -> Target: %s",
-                             virtualX, virtualY, targetConn == CONN_HANDLE_USB_DEVICE ? "USB-C (1000Hz HID)" : String(targetConn).c_str());
+                    const MonitorConfig& dstMon = monitors[newMonitorIndex];
+                    String dstCliName = getKvmClientNameByMac(dstMon.mac);
+                    if (dstCliName.length() == 0) dstCliName = dstMon.mac;
+                    if (targetConn == CONN_HANDLE_USB_DEVICE) {
+                        logPrint("[PC SWITCH] Cursor saved at (%ld, %ld) -> Target: USB-C (1000Hz HID) | %s PC '%s' [%s]",
+                                 virtualX, virtualY, getOsDisplayName(dstMon.os), dstCliName.c_str(), dstMon.mac.c_str());
+                    } else {
+                        logPrint("[PC SWITCH] Cursor saved at (%ld, %ld) -> Target: BLE conn %u | %s PC '%s' [%s]",
+                                 virtualX, virtualY, (unsigned)targetConn, getOsDisplayName(dstMon.os), dstCliName.c_str(), dstMon.mac.c_str());
+                    }
                     // updateKvmPowerAndRateProfiles(monitors[newMonitorIndex].mac, true);
                     syncPhysicalKeyboardLedsForPc(monitors[newMonitorIndex].mac);
                     sendAbsoluteCoordinates(targetConn, newMonitorIndex, virtualX, virtualY, "PC SWITCH");

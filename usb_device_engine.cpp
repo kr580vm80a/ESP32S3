@@ -16,13 +16,28 @@ void logPrint(const char* format, ...);
 
 static volatile int s_usbHostOs = -1;
 static volatile bool s_seenMsftDescriptor = false;
+static volatile bool s_seenWindowsLedSync = false;
+static uint32_t s_usbMountTimeMs = 0;
+static bool s_waitingInitialOsDetect = false;
 static String s_usbBoundMac = "";
 static bool s_usbDetectionAttempted = false;
 static volatile bool s_probeActive = false;
 static volatile uint32_t s_probeStartTime = 0;
 static volatile int s_probeTargetOs = -1;
 static volatile bool s_probeSentRelease = false;
+static volatile int s_pendingRevertOs = -1;
+static volatile bool s_pendingProbeCheck = false;
+static volatile uint32_t s_pendingProbeCheckAtMs = 0;
+static uint32_t s_lastAutoProbePerClientMs[MAX_SUPPORTED_KVM_CLIENTS] = {0};
 static uint8_t s_probeInitialLeds[MAX_SUPPORTED_KVM_CLIENTS] = {0};
+
+static void sendUsbKeyboardWaitReady(const uint8_t* rep8) {
+    if (!tud_ready() || !rep8) return;
+    for (int w = 0; w < 15 && !tud_hid_n_ready(0); w++) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    tud_hid_n_report(0, REPORT_ID_KEYBOARD, rep8, 8);
+}
 
 // Override TinyUSB weak callback to catch Microsoft OS String Descriptor (0xEE)
 extern "C" uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
@@ -171,78 +186,85 @@ void usb_device_clear_bound_mac() {
     s_usbDetectionAttempted = false;
 }
 
+void usb_device_unbind_to_foreign() {
+    s_usbBoundMac = "";
+    s_probeActive = false;
+    s_usbDetectionAttempted = true;
+    checkAndResumeAdvertising();
+    updateKvmPowerAndRateProfiles("", true);
+    updateSmartAccumulatorProfile();
+}
+
 void usb_device_check_detection() {
     if (!usb_device_is_connected() || s_usbHostOs == -1) return;
     if (s_usbBoundMac.length() > 0 && !s_probeActive) return;
 
-    // Collect all unique candidate MACs in active layout that match s_usbHostOs
-    int matchingCount = 0;
-    String matchingMacs[MAX_SUPPORTED_KVM_CLIENTS];
-    for (int i = 0; i < monitorCount; i++) {
-        if (monitors[i].os == s_usbHostOs && monitors[i].mac.length() > 0 &&
-            !monitors[i].mac.equals("USB")) {
-            bool found = false;
-            for (int m = 0; m < matchingCount; m++) {
-                if (matchingMacs[m].equals(monitors[i].mac)) { found = true; break; }
-            }
-            if (!found && matchingCount < MAX_SUPPORTED_KVM_CLIENTS) {
-                matchingMacs[matchingCount++] = monitors[i].mac;
-            }
-        }
-    }
-
+    int matchingCount = getLayoutBlePcCountByOs(s_usbHostOs);
     if (matchingCount == 0) {
         logPrint("[USB DETECT] No layout monitor matched detected OS (%s) -> Foreign USB-C Direct Pass-Through (Boundless) active!",
                  s_usbHostOs == OS_WINDOWS ? "Windows" : "macOS");
         return;
     }
 
-    // Check how many matching-OS layout PCs are currently connected via BLE
-    int connectedBleCount = 0;
-    for (int m = 0; m < matchingCount; m++) {
-        for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
-            if (kvmClients[k].active && kvmClients[k].conn_id != BLE_HS_CONN_HANDLE_NONE &&
-                kvmClients[k].mac.equals(matchingMacs[m])) {
-                connectedBleCount++;
-                break;
-            }
-        }
-    }
+    int connectedBleCount = getConnectedLayoutBlePcCountByOs(s_usbHostOs);
 
-    if (connectedBleCount == 0) {
-        logPrint("[USB DETECT] %d %s candidate(s) in layout, 0 connected via BLE -> Foreign USB-C Direct Pass-Through (Boundless) active until BLE verifies!",
-                 matchingCount, (s_usbHostOs == OS_WINDOWS ? "Windows" : "macOS"));
+    if (s_usbHostOs == OS_MAC) {
+        logPrint("[USB DETECT] macOS USB-C host ready (%d layout Mac(s), %d on BLE) -> Foreign Boundless active (Right-drag: CCW=Left Mac, CW=Right Mac, Zigzag=Foreign)",
+                 matchingCount, connectedBleCount);
         return;
     }
 
-    // Snapshot initial LED states before sending Echo Probe so toggle works regardless of initial Caps/Scroll state
+    if (connectedBleCount == 0) {
+        logPrint("[USB DETECT] %d Windows candidate(s) in layout, 0 connected via BLE -> Foreign USB-C Direct Pass-Through (Boundless) active until BLE verifies!",
+                 matchingCount);
+        return;
+    }
+
+    // Snapshot initial LED states before sending Echo Probe so toggle works regardless of initial ScrollLock state
     for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
         s_probeInitialLeds[k] = kvmClients[k].ledState;
     }
 
     // Trigger Echo Probe to cryptographically verify whether USB-C host is actually the BLE layout PC
-    logPrint("[USB DETECT] Starting Echo Probe for %s (%d BLE connected candidate(s))...",
-             (s_usbHostOs == OS_WINDOWS ? "Windows (ScrollLock)" : "macOS (CapsLock)"), connectedBleCount);
+    logPrint("[USB DETECT] Starting Echo Probe for Windows (ScrollLock) (%d BLE connected candidate(s))...",
+             connectedBleCount);
     s_probeActive = true;
     s_probeStartTime = millis();
-    s_probeTargetOs = s_usbHostOs;
+    s_probeTargetOs = OS_WINDOWS;
     s_probeSentRelease = false;
 
-    if (s_usbHostOs == OS_WINDOWS) {
-        uint8_t p[8] = {0, 0, 0x47, 0, 0, 0, 0, 0}; // ScrollLock press
-        usb_device_send_keyboard(p);
-        uint8_t rel[8] = {0};
-        usb_device_send_keyboard(rel);
-        s_probeSentRelease = true;
-    } else if (s_usbHostOs == OS_MAC) {
-        uint8_t p[8] = {0, 0, 0x39, 0, 0, 0, 0, 0}; // CapsLock press
-        usb_device_send_keyboard(p);
-        // Released after 80ms in usb_device_loop()
-    }
+    uint8_t p[8] = {0, 0, 0x47, 0, 0, 0, 0, 0}; // ScrollLock press (released after 25ms in usb_device_loop)
+    sendUsbKeyboardWaitReady(p);
 }
 
 void usb_device_on_ble_led_report(const String& mac, uint8_t leds) {
-    if (!s_probeActive) return;
+    if (!s_probeActive) {
+        // When a Windows BLE PC finishes initializing HidBthLe, Windows sends its initial LED state (~700-1050ms after HID subscribe).
+        // Use this exact readiness signal to trigger the USB Echo Probe if USB is still unbound!
+        if (usb_device_is_connected() && s_usbHostOs == OS_WINDOWS && s_usbBoundMac.length() == 0) {
+            bool isWinLayoutCandidate = false;
+            for (int i = 0; i < monitorCount; i++) {
+                if (monitors[i].os == OS_WINDOWS && monitors[i].mac.equals(mac)) {
+                    isWinLayoutCandidate = true;
+                    break;
+                }
+            }
+            if (isWinLayoutCandidate) {
+                for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
+                    if (kvmClients[k].mac.equals(mac)) {
+                        uint32_t now = millis();
+                        if (s_lastAutoProbePerClientMs[k] == 0 || (int32_t)(now - s_lastAutoProbePerClientMs[k]) > 3000) {
+                            s_lastAutoProbePerClientMs[k] = now;
+                            s_pendingProbeCheck = true;
+                            s_pendingProbeCheckAtMs = now + 80;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     bool isCandidate = false;
     for (int i = 0; i < monitorCount; i++) {
@@ -265,22 +287,15 @@ void usb_device_on_ble_led_report(const String& mac, uint8_t leds) {
     }
 
     if (match) {
+        int matchedOs = s_probeTargetOs;
         s_probeActive = false;
+        s_pendingProbeCheck = false;
         usb_device_set_bound_mac(mac);
-        logPrint("[USB DETECT] >>> Echo Probe Match! USB verified physically connected to %s (1000Hz) <<<", mac.c_str());
-        // Revert key on USB host to restore original state
-        if (s_probeTargetOs == OS_WINDOWS) {
-            uint8_t p[8] = {0, 0, 0x47, 0, 0, 0, 0, 0};
-            usb_device_send_keyboard(p);
-            uint8_t rel[8] = {0};
-            usb_device_send_keyboard(rel);
-        } else if (s_probeTargetOs == OS_MAC) {
-            uint8_t p[8] = {0, 0, 0x39, 0, 0, 0, 0, 0};
-            usb_device_send_keyboard(p);
-            vTaskDelay(pdMS_TO_TICKS(50));
-            uint8_t rel[8] = {0};
-            usb_device_send_keyboard(rel);
-        }
+        String cliName = getKvmClientNameByMac(mac);
+        logPrint("[USB DETECT] >>> Echo Probe Match! Bound USB-C (1000Hz) to %s PC '%s' [%s] <<<",
+                 getOsDisplayName(matchedOs), cliName.length() > 0 ? cliName.c_str() : "PC", mac.c_str());
+        // Schedule clean key revert on Core 1 usb_device_loop (never block NimBLE callback)
+        s_pendingRevertOs = matchedOs;
     }
 }
 
@@ -289,13 +304,17 @@ void usb_device_on_ble_connect(const String& mac, int os) {
     if (s_usbHostOs == -1) return;
     if (os != s_usbHostOs) return;
     if (s_usbBoundMac.equals(mac) && !s_probeActive) {
+        if (isWebServiceModeActive()) {
+            logPrint("[USB DETECT] USB-bound PC %s connected via BLE during Web Service Mode -> Holding link until Web Service ends.", mac.c_str());
+            return;
+        }
         logPrint("[USB DETECT] USB-bound PC %s reconnected via BLE while USB-C is active -> Ejecting BLE link...", mac.c_str());
         ejectUsbBoundBleClient();
         return;
     }
-    if (s_usbBoundMac.length() == 0) {
-        logPrint("[USB DETECT] Candidate %s connected via BLE (%s). Checking USB binding...",
-                 mac.c_str(), os == OS_MAC ? "Mac" : "Win");
+    if (s_usbBoundMac.length() == 0 && os == OS_WINDOWS) {
+        logPrint("[USB DETECT] Candidate %s connected via BLE (Win). Checking USB binding...",
+                 mac.c_str());
         usb_device_check_detection();
     }
 }
@@ -303,7 +322,7 @@ void usb_device_on_ble_connect(const String& mac, int os) {
 void usb_device_init() {
     if (s_usbDeviceStarted) return;
     logPrint("[USB DEVICE] Initializing TinyUSB HID Mouse, Keyboard, Consumer & Absolute Pointer...");
-    USB.productName(BLE_DEVICE_NAME);
+    USB.productName(getFullBleDeviceName().c_str());
     USB.manufacturerName("Espressif");
     USB.onEvent([](void* arg, esp_event_base_t base, int32_t id, void* data) {
         if (id == ARDUINO_USB_STARTED_EVENT) {
@@ -331,16 +350,20 @@ void usb_device_loop() {
 
     if (s_eventMounted) {
         s_eventMounted = false;
-        if (s_seenMsftDescriptor) {
+        s_usbMountTimeMs = millis();
+        if (s_seenMsftDescriptor || s_seenWindowsLedSync) {
             s_usbHostOs = OS_WINDOWS;
-        } else if (s_usbHostOs != OS_WINDOWS) {
-            s_usbHostOs = OS_MAC;
+            s_waitingInitialOsDetect = false;
+            logPrint("[USB DEVICE] Host PC MOUNTED device (Ready for 1000Hz HID)! Detected OS: Windows (%s)",
+                     s_seenMsftDescriptor ? "MSFT100" : "HID LED Sync");
+            s_usbDetectionAttempted = true;
+            usb_device_check_detection();
+            updateSmartAccumulatorProfile();
+        } else {
+            // Windows caches String Descriptor 0xEE in Registry after first plug-in,
+            // so wait 150ms for Windows kbdhid.sys enumeration SET_REPORT (LED sync, ~40ms) before assuming macOS!
+            s_waitingInitialOsDetect = true;
         }
-        logPrint("[USB DEVICE] Host PC MOUNTED device (Ready for 1000Hz HID)! Detected OS: %s",
-                 (s_usbHostOs == OS_WINDOWS) ? "Windows (MSFT100)" : "macOS / Apple HID");
-        s_usbDetectionAttempted = true;
-        usb_device_check_detection();
-        updateSmartAccumulatorProfile();
     }
     if (s_eventUnmounted) {
         s_eventUnmounted = false;
@@ -349,6 +372,10 @@ void usb_device_loop() {
             logPrint("[USB DEVICE] Filtered transient USB bus reset during enumeration (tud_ready is active).");
         } else {
             s_seenMsftDescriptor = false;
+            s_seenWindowsLedSync = false;
+            s_waitingInitialOsDetect = false;
+            s_usbMountTimeMs = 0;
+            s_pendingProbeCheck = false;
             s_usbHostOs = -1;
             String oldBoundMac = s_usbBoundMac;
             usb_device_clear_bound_mac();
@@ -372,6 +399,8 @@ void usb_device_loop() {
     if (s_eventSuspended) {
         s_eventSuspended = false;
         s_seenMsftDescriptor = false;
+        s_seenWindowsLedSync = false;
+        s_waitingInitialOsDetect = false;
         checkAndResumeAdvertising();
         if (s_usbBoundMac.length() > 0) {
             logPrint("[USB DEVICE] USB Bus Suspended (Cable unplugged or PC Sleep) -> Unlocked BLE Whitelist & resuming BLE for %s", s_usbBoundMac.c_str());
@@ -396,55 +425,116 @@ void usb_device_loop() {
         }
     }
 
-    // Authoritative hardware state synchronization:
-    // If TinyUSB is ready (tud_ready()), ensure OS and layout binding are checked once!
-    if (s_usbDeviceStarted && tud_ready()) {
-        if (s_usbHostOs == -1) {
-            s_usbHostOs = s_seenMsftDescriptor ? OS_WINDOWS : OS_MAC;
+    if (s_hasPendingLeds) {
+        s_hasPendingLeds = false;
+        uint8_t leds = s_pendingLeds;
+        logPrint("[USB DEVICE] PC sent keyboard LED state: 0x%02X (Caps: %d, Num: %d, Scroll: %d)",
+                 leds, (leds & 0x02) ? 1 : 0, (leds & 0x01) ? 1 : 0, (leds & 0x04) ? 1 : 0);
+
+        // Windows kbdhid.sys always sends SET_REPORT LED state within ~40ms of USB mount (or with Num/Scroll bits 0x05),
+        // whereas macOS never sends unsolicited enumeration LED reports and never sets NumLock/ScrollLock.
+        bool isEnumWindow = (s_usbMountTimeMs > 0) && ((uint32_t)(millis() - s_usbMountTimeMs) <= 2000);
+        bool hasWinOnlyBits = (leds & 0x05) != 0;
+        if ((isEnumWindow || hasWinOnlyBits) && s_usbHostOs != OS_WINDOWS) {
+            s_seenWindowsLedSync = true;
+            s_usbHostOs = OS_WINDOWS;
+            if (s_waitingInitialOsDetect) {
+                s_waitingInitialOsDetect = false;
+                logPrint("[USB DEVICE] Host PC MOUNTED device (Ready for 1000Hz HID)! Detected OS: Windows (HID LED Sync)");
+            } else {
+                logPrint("[USB DEVICE] Upgraded detected USB Host OS -> Windows (HID LED Sync 0x%02X)!", leds);
+            }
+            s_usbDetectionAttempted = true;
+            usb_device_check_detection();
+            updateSmartAccumulatorProfile();
         }
-        if (s_usbBoundMac.length() == 0 && !s_usbDetectionAttempted) {
+
+        if (s_ledCallback) {
+            s_ledCallback(leds);
+        }
+    }
+
+    if (s_waitingInitialOsDetect && (uint32_t)(millis() - s_usbMountTimeMs) >= 150) {
+        s_waitingInitialOsDetect = false;
+        if (s_usbHostOs != OS_WINDOWS) {
+            s_usbHostOs = OS_MAC;
+        }
+        logPrint("[USB DEVICE] Host PC MOUNTED device (Ready for 1000Hz HID)! Detected OS: %s",
+                 (s_usbHostOs == OS_WINDOWS) ? "Windows (MSFT100)" : "macOS / Apple HID");
+        s_usbDetectionAttempted = true;
+        usb_device_check_detection();
+        updateSmartAccumulatorProfile();
+    }
+
+    // Authoritative hardware state synchronization:
+    // If TinyUSB is ready (tud_ready()) and ARDUINO_USB_STARTED_EVENT was missed, initiate 150ms OS detection window once!
+    if (s_usbDeviceStarted && tud_ready() && !s_waitingInitialOsDetect) {
+        if (s_usbHostOs == -1) {
+            if (s_seenMsftDescriptor || s_seenWindowsLedSync) {
+                s_usbHostOs = OS_WINDOWS;
+            } else if (s_usbMountTimeMs == 0) {
+                s_usbMountTimeMs = millis();
+                s_waitingInitialOsDetect = true;
+            } else {
+                s_usbHostOs = OS_MAC;
+            }
+        }
+        if (!s_waitingInitialOsDetect && s_usbBoundMac.length() == 0 && !s_usbDetectionAttempted) {
             s_usbDetectionAttempted = true;
             logPrint("[USB DEVICE] Hardware link ready (1000Hz HID)! Checking layout binding for USB...");
             usb_device_check_detection();
             updateSmartAccumulatorProfile();
         }
     }
-    if (s_hasPendingLeds) {
-        s_hasPendingLeds = false;
-        uint8_t leds = s_pendingLeds;
-        logPrint("[USB DEVICE] PC sent keyboard LED state: 0x%02X (Caps: %d, Num: %d, Scroll: %d)",
-                 leds, (leds & 0x02) ? 1 : 0, (leds & 0x01) ? 1 : 0, (leds & 0x04) ? 1 : 0);
-        if (s_ledCallback) {
-            s_ledCallback(leds);
+
+    // Execute deferred Echo Probe revert tap safely on Core 1
+    if (s_pendingRevertOs != -1) {
+        int revOs = s_pendingRevertOs;
+        s_pendingRevertOs = -1;
+        uint8_t rel[8] = {0};
+        if (!s_probeSentRelease) {
+            sendUsbKeyboardWaitReady(rel);
+            vTaskDelay(pdMS_TO_TICKS(15));
+            s_probeSentRelease = true;
+        }
+        if (revOs == OS_WINDOWS) {
+            uint8_t p[8] = {0, 0, 0x47, 0, 0, 0, 0, 0};
+            sendUsbKeyboardWaitReady(p);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            sendUsbKeyboardWaitReady(rel);
+        } else if (revOs == OS_MAC) {
+            uint8_t p[8] = {0, 0, 0x39, 0, 0, 0, 0, 0};
+            sendUsbKeyboardWaitReady(p);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            sendUsbKeyboardWaitReady(rel);
+        }
+        updateSmartAccumulatorProfile();
+    }
+
+    // Trigger deferred Echo Probe once a Windows BLE client's HidBthLe LED output pipe reports ready
+    if (s_pendingProbeCheck && !s_probeActive && (int32_t)(millis() - s_pendingProbeCheckAtMs) >= 0) {
+        s_pendingProbeCheck = false;
+        if (usb_device_is_connected() && s_usbHostOs == OS_WINDOWS && s_usbBoundMac.length() == 0) {
+            logPrint("[USB DETECT] Windows BLE Keyboard LED pipe ready -> Checking USB binding...");
+            usb_device_check_detection();
         }
     }
 
-    // Active probe timeout handling
+    // Active probe release & timeout handling
     if (s_probeActive) {
         uint32_t elapsed = millis() - s_probeStartTime;
-        // Release CapsLock after 80ms for Mac
-        if (s_probeTargetOs == OS_MAC && !s_probeSentRelease && elapsed >= 80) {
+        uint32_t releaseMs = (s_probeTargetOs == OS_MAC) ? 80 : 25;
+        if (!s_probeSentRelease && elapsed >= releaseMs) {
             uint8_t rel[8] = {0};
-            usb_device_send_keyboard(rel);
+            sendUsbKeyboardWaitReady(rel);
             s_probeSentRelease = true;
         }
-        // Timeout after 400ms
-        if (elapsed >= 400) {
+        // Timeout after 650ms (accommodates BLE Slave Latency up to 337ms + OS HID round-trip)
+        if (elapsed >= 650) {
+            int timedOutOs = s_probeTargetOs;
             s_probeActive = false;
             logPrint("[USB DETECT] Probe timeout: No BLE client echoed -> Foreign USB-C Direct Pass-Through (Boundless) active!");
-            if (s_probeTargetOs == OS_MAC) {
-                uint8_t p[8] = {0, 0, 0x39, 0, 0, 0, 0, 0};
-                usb_device_send_keyboard(p);
-                vTaskDelay(pdMS_TO_TICKS(50));
-                uint8_t rel[8] = {0};
-                usb_device_send_keyboard(rel);
-            } else if (s_probeTargetOs == OS_WINDOWS) {
-                uint8_t p[8] = {0, 0, 0x47, 0, 0, 0, 0, 0};
-                usb_device_send_keyboard(p);
-                uint8_t rel[8] = {0};
-                usb_device_send_keyboard(rel);
-            }
-            updateSmartAccumulatorProfile();
+            s_pendingRevertOs = timedOutOs;
         }
     }
 }

@@ -360,7 +360,42 @@ static void lockAllActiveLayoutPcs(uint16_t skipConnHandle) {
     }, "lockAllTask", 4096, (void*)(uintptr_t)skipConnHandle, 1, NULL);
 }
 
-// --- Hardware Macro Interception (Double-Tap Lock All, Win+Shift+S -> Cmd+Shift+4, Win+L -> Ctrl+Cmd+Q) ---
+static void handleConsumerLockPress(uint16_t consumerUsage, int targetOs, uint16_t targetConn) {
+    auto lockTargetConn = [&]() {
+        if (targetOs == OS_MAC) {
+            sendMacLockShortcut(targetConn);
+        } else {
+            uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
+            sendHidReport(mediaInputChar, targetConn, transRep, 2);
+        }
+    };
+
+    if (g_lockMode == 0) {
+        s_lastLockTapTimeMs = 0;
+        s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+        logPrint("[LOCK ALL] 🔒 Single-tap Consumer Lock (lock=0) -> Locking active PC + all layout PCs...");
+        led_trigger_bright_pulse(targetOs);
+        lockTargetConn();
+        lockAllActiveLayoutPcs(targetConn);
+        return;
+    }
+
+    uint32_t now = millis();
+    if (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS)) {
+        uint16_t alreadyLockedConn = s_firstTapLockedConn;
+        s_lastLockTapTimeMs = 0;
+        s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+        logPrint("[LOCK ALL] 🔒🔒 Double-tap Consumer Lock detected! Locking all PCs in active layout...");
+        led_trigger_bright_pulse(targetOs);
+        lockAllActiveLayoutPcs(alreadyLockedConn);
+    } else {
+        s_lastLockTapTimeMs = now;
+        s_firstTapLockedConn = targetConn;
+        lockTargetConn();
+    }
+}
+
+// --- Hardware Macro Interception (Single/Double-Tap Lock All, Win+Shift+S -> Cmd+Shift+4, Win+L -> Ctrl+Cmd+Q) ---
 static bool s_snipSuppressUntilRelease = false;
 static bool s_lockSuppressUntilRelease = false;
 
@@ -389,6 +424,19 @@ static bool checkSpecialMacCombos(uint8_t rawMods, uint8_t* rep8, int targetOs, 
     }
 
     if (isWinLRisingEdge) {
+        if (g_lockMode == 0) {
+            s_lastLockTapTimeMs = 0;
+            s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
+            logPrint("[LOCK ALL] 🔒 Single-tap Lock (lock=0) -> Locking active PC + all layout PCs...");
+            led_trigger_bright_pulse(targetOs);
+            lockAllActiveLayoutPcs(targetConn);
+            if (targetOs == OS_MAC) {
+                s_lockSuppressUntilRelease = true;
+                sendMacLockShortcut(targetConn);
+                return true;
+            }
+            return false; // On Windows, let native Win+L press/release pass cleanly to targetConn
+        }
         uint32_t now = millis();
         bool isDoubleTap = (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS));
         if (isDoubleTap) {
@@ -417,6 +465,12 @@ static bool checkSpecialMacCombos(uint8_t rawMods, uint8_t* rep8, int targetOs, 
             }
             return false;
         }
+    }
+
+    // Clear suppression flags cleanly even if active OS switched mid-chord
+    if (!hasKeys && rawMods == 0) {
+        s_snipSuppressUntilRelease = false;
+        s_lockSuppressUntilRelease = false;
     }
 
     if (targetOs != OS_MAC) return false;
@@ -1175,7 +1229,7 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
         uint16_t rawUsage = (uint16_t)(pData[0] | (pData[1] << 8));
         uint16_t consumerUsage = translateConsumerUsage(rawUsage);
         bool isLockUsage = (consumerUsage == HID_USAGE_CONSUMER_AL_LOCK || consumerUsage == HID_USAGE_SYSTEM_SLEEP);
-        if (!isLockUsage && consumerUsage == 0) {
+        if (!isLockUsage) {
             s_prevWasConsumerLock = false;
         }
         if (consumerUsage == HID_USAGE_CONSUMER_AL_CALCULATOR && targetOs == OS_MAC) {
@@ -1183,24 +1237,7 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
         } else if (isLockUsage) {
             if (!s_prevWasConsumerLock) {
                 s_prevWasConsumerLock = true;
-                uint32_t now = millis();
-                if (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS)) {
-                    uint16_t alreadyLockedConn = s_firstTapLockedConn;
-                    s_lastLockTapTimeMs = 0;
-                    s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
-                    logPrint("[LOCK ALL] 🔒🔒 Double-tap Consumer Lock detected! Locking all PCs in active layout...");
-                    led_trigger_bright_pulse(targetOs);
-                    lockAllActiveLayoutPcs(alreadyLockedConn);
-                } else {
-                    s_lastLockTapTimeMs = now;
-                    s_firstTapLockedConn = targetConn;
-                    if (targetOs == OS_MAC) {
-                        sendMacLockShortcut(targetConn);
-                    } else {
-                        uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
-                        sendHidReport(mediaInputChar, targetConn, transRep, 2);
-                    }
-                }
+                handleConsumerLockPress(consumerUsage, targetOs, targetConn);
             }
         } else {
             uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
@@ -1213,7 +1250,7 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
         uint16_t rawUsage = (uint16_t)(pData[1] | (pData[2] << 8));
         uint16_t consumerUsage = translateConsumerUsage(rawUsage);
         bool isLockUsage = (consumerUsage == HID_USAGE_CONSUMER_AL_LOCK || consumerUsage == HID_USAGE_SYSTEM_SLEEP);
-        if (!isLockUsage && consumerUsage == 0) {
+        if (!isLockUsage) {
             s_prevWasConsumerLock = false;
         }
         if (consumerUsage == HID_USAGE_CONSUMER_AL_CALCULATOR && targetOs == OS_MAC) {
@@ -1221,24 +1258,7 @@ void processKeyboardEvent(uint16_t charHandle, const uint8_t* pData, size_t leng
         } else if (isLockUsage) {
             if (!s_prevWasConsumerLock) {
                 s_prevWasConsumerLock = true;
-                uint32_t now = millis();
-                if (s_lastLockTapTimeMs > 0 && (now - s_lastLockTapTimeMs <= LOCK_DOUBLE_TAP_WINDOW_MS)) {
-                    uint16_t alreadyLockedConn = s_firstTapLockedConn;
-                    s_lastLockTapTimeMs = 0;
-                    s_firstTapLockedConn = BLE_HS_CONN_HANDLE_NONE;
-                    logPrint("[LOCK ALL] 🔒🔒 Double-tap Consumer Lock detected! Locking all PCs in active layout...");
-                    led_trigger_bright_pulse(targetOs);
-                    lockAllActiveLayoutPcs(alreadyLockedConn);
-                } else {
-                    s_lastLockTapTimeMs = now;
-                    s_firstTapLockedConn = targetConn;
-                    if (targetOs == OS_MAC) {
-                        sendMacLockShortcut(targetConn);
-                    } else {
-                        uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };
-                        sendHidReport(mediaInputChar, targetConn, transRep, 2);
-                    }
-                }
+                handleConsumerLockPress(consumerUsage, targetOs, targetConn);
             }
         } else {
             uint8_t transRep[2] = { (uint8_t)(consumerUsage & 0xFF), (uint8_t)((consumerUsage >> 8) & 0xFF) };

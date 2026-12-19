@@ -356,8 +356,13 @@ bool connectToKeyboard() {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    // Dynamic Yield: Shift PCs to Standby profile while connecting keyboard to ensure 100% collision-free link creation
-    // 650ms allows connected Windows/macOS hosts to complete their LLCP interval exchange before initiating central connection
+    // Dynamic Yield: Shift PCs AND already-connected Mouse out of 7.5ms while connecting keyboard
+    // so ESP32-S3 controller never hits two-7.5ms-link rc=525 collisions during ble_gap_connect!
+    bool relaxedMouse = false;
+    if (mouseConnected && pMouseClient && pMouseClient->isConnected()) {
+        pMouseClient->updateConnParams(16, 24, 10, 216);
+        relaxedMouse = true;
+    }
     updateKvmPowerAndRateProfiles("", true);
     vTaskDelay(pdMS_TO_TICKS(650));
 
@@ -415,6 +420,10 @@ bool connectToKeyboard() {
     if (targetKbAdv) {
         delete targetKbAdv;
         targetKbAdv = nullptr;
+    }
+
+    if (relaxedMouse && mouseConnected && pMouseClient && pMouseClient->isConnected()) {
+        pMouseClient->updateConnParams(6, 6, 44, 216);
     }
 
     if (!connRes) {
@@ -587,7 +596,7 @@ bool connectToMouse() {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    // Dynamic Yield: Shift PCs to Standby profile while connecting mouse to ensure collision-free link creation
+    // Dynamic Yield: Shift PCs AND already-connected Keyboard out of tight intervals while connecting mouse
     updateKvmPowerAndRateProfiles("", true);
     vTaskDelay(pdMS_TO_TICKS(650));
 

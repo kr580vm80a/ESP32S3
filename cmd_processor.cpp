@@ -10,20 +10,26 @@
 #include "mbedtls/sha256.h"
 
 static String bleRxBuffer = "";
+static volatile uint16_t s_lastBleRxConnHandle = BLE_HS_CONN_HANDLE_NONE;
 
 void ConfigTxCallbacks::onSubscribe(NimBLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc, uint16_t subValue) {
     if (!isWebServiceModeActive()) return;
-    if (subValue > 0 && desc) {
-        markClientAsWebConfig(desc->conn_handle);
-    } else if (subValue == 0) {
-        logPrint("[BLE Server] 🟣 Web client unsubscribed from Config TX notifications.");
+    // Do NOT call markClientAsWebConfig on subValue > 0: NimBLE automatically replays stored NVS CCCDs
+    // whenever any previously-used bonded PC reconnects, which would falsely claim the Web session and stop advertising!
+    if (subValue == 0 && desc && isActiveWebClientConn(desc->conn_handle)) {
+        logPrint("[BLE Server] 🟣 Web client (conn: %d) unsubscribed from Config TX notifications.", desc->conn_handle);
         deactivateWebServiceMode();
     }
 }
 
 void ConfigRxCallbacks::onWrite(NimBLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc) {
     uint16_t connHandle = desc ? desc->conn_handle : BLE_HS_CONN_HANDLE_NONE;
-    markClientAsWebConfig(connHandle);
+    if (connHandle != BLE_HS_CONN_HANDLE_NONE) {
+        s_lastBleRxConnHandle = connHandle;
+    }
+    if (isWebServiceModeActive()) {
+        markClientAsWebConfig(connHandle);
+    }
     std::string rxValue = pCharacteristic->getValue();
     if (rxValue.length() > 0) {
         bleRxBuffer += String(rxValue.c_str());
@@ -54,21 +60,12 @@ void sendConfigResponse(const String& response) {
     String fullResp = response;
     if (!fullResp.endsWith("\n")) fullResp += "\n";
     Serial.print(fullResp);
-    if (isWebServiceModeActive() && configTxChar && configTxChar->getSubscribedCount() > 0) {
+    if (isWebServiceModeActive() && getWebClientConnHandle() != BLE_HS_CONN_HANDLE_NONE) {
         size_t len = fullResp.length();
-        size_t chunkSize = 240; // Safe chunk size to avoid exhausting BLE packet memory
-
         if (!response.equals("PONG")) {
-            logPrint("[BLE TX] Sending %d bytes in %d-byte chunks...", (int)len, (int)chunkSize);
+            logPrint("[BLE TX] Sending %d bytes to Web conn %d...", (int)len, getWebClientConnHandle());
         }
-
-        for (size_t i = 0; i < len; i += chunkSize) {
-            String chunk = fullResp.substring(i, min(i + chunkSize, len));
-            configTxChar->setValue((const uint8_t*)chunk.c_str(), chunk.length());
-            configTxChar->notify();
-            lastConfigActivityTime = millis();
-            vTaskDelay(pdMS_TO_TICKS(35)); // Yield CPU to IDLE task and let NimBLE host flush HCI buffers
-        }
+        sendWebBlePayload((const uint8_t*)fullResp.c_str(), len, 20);
     }
 }
 
@@ -95,6 +92,15 @@ void processCommand(String input, bool isBleSource) {
 
     // Web Bluetooth Authorization Check (Challenge-Response SHA-256)
     if (isBleSource) {
+        if (!isWebServiceModeActive()) {
+            logPrint("[BLE AUTH] Rejected '%s': Web Service Mode is OFF (Hold BOOT button for 2s).", input.c_str());
+            if (s_lastBleRxConnHandle != BLE_HS_CONN_HANDLE_NONE) {
+                const char* msg = "ERROR_WEB_DISABLED Hold BOOT button for 2s to enable Web Service Mode\n";
+                sendWebBlePayload((const uint8_t*)msg, strlen(msg), 0, s_lastBleRxConnHandle);
+            }
+            return;
+        }
+
         if (input.equalsIgnoreCase("GET_CHALLENGE") || input.equalsIgnoreCase("AUTH_CHALLENGE")) {
             char nonceBuf[17];
             uint32_t r1 = esp_random();
@@ -246,18 +252,23 @@ void processCommand(String input, bool isBleSource) {
         logPrint("--- [END NVS FLASH DUMP] ---");
 
         logPrint("--- [CONNECTED DEVICES STATUS] ---");
-        logPrint("[KVM Cursor Mode] %s",
+        logPrint("[KVM Cursor Mode] %s | Foreign KeepAlive: %s",
                  isForeignUsbOverrideActive() ? "BOUNDLESS (Foreign USB-C Override 1000Hz)" :
-                 (isBoundlessModeActive() ? "BOUNDLESS (1:1 Direct Pass-Through)" : "MULTI-PC VIRTUAL DESKTOP (Borders Active)"));
+                 (isBoundlessModeActive() ? "BOUNDLESS (1:1 Direct Pass-Through)" : "MULTI-PC VIRTUAL DESKTOP (Borders Active)"),
+                 g_foreignKeepAlive ? "ON" : "OFF");
 
         // 1. USB-C PC Connection
         if (usb_device_is_connected()) {
             int uOs = usb_device_get_detected_os();
-            const char* osStr = (uOs == OS_MAC) ? "macOS" : (uOs == OS_ANDROID ? "Android" : "Windows");
+            const char* osStr = getOsDisplayName(uOs);
             String boundMac = usb_device_get_bound_mac();
+            String boundName = getKvmClientNameByMac(boundMac);
+            String boundDesc = boundMac.length() > 0
+                ? (boundName.length() > 0 ? (boundMac + " (" + boundName + ")") : boundMac)
+                : "None (Foreign Direct)";
             String wlExcl = getActiveAdvExcludedMac();
             logPrint("[USB-C PC] Connected (1000Hz HID, Latency: 0) | Bound MAC: %s | Detected OS: %s | BLE Ejected / Whitelist Locked: %s",
-                     boundMac.length() > 0 ? boundMac.c_str() : "None (Foreign Direct)", osStr,
+                     boundDesc.c_str(), osStr,
                      boundMac.length() > 0 ? "YES (Radio Slot Freed)" : (wlExcl.length() > 0 ? wlExcl.c_str() : "NO"));
         } else {
             logPrint("[USB-C PC] Disconnected");
@@ -323,6 +334,7 @@ void processCommand(String input, bool isBleSource) {
         }
 
         // 4. BLE PC Clients
+        logPrint("[BLE Whitelist] %s", getActiveWhitelistSummary().c_str());
         logPrint("[BLE PC Clients]");
         int connectedPcCount = 0;
         for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
@@ -385,15 +397,17 @@ void processCommand(String input, bool isBleSource) {
         String mode = input.substring(9);
         mode.trim();
         bool enable = mode.equalsIgnoreCase("ON") || mode.equals("1");
-        if (isBleSource) {
-            log_manager_set_ble_live(enable);
-        } else {
+        if (!enable) {
             log_manager_set_ble_live(false);
-            if (enable) {
+        }
+        sendConfigResponse(enable ? "OK_LIVE_LOG ON" : "OK_LIVE_LOG OFF");
+        if (enable) {
+            if (isBleSource) {
+                log_manager_set_ble_live(true);
+            } else {
                 log_manager_send_uart_tail();
             }
         }
-        sendConfigResponse(enable ? "OK_LIVE_LOG ON" : "OK_LIVE_LOG OFF");
     } else if (input == "GET_LOGS_LIST") {
         size_t totalB = 0, usedB = 0;
         std::vector<LogFileEntry> files = log_manager_list_files(&totalB, &usedB);

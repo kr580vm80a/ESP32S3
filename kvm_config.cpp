@@ -1,18 +1,20 @@
 #include "kvm_config.h"
+#include "ble_server.h"
 #include "usb_manager.h"
 #include "usb_device_engine.h"
 #include "cursor_engine.h"
+#include "log_manager.h"
 
 static String pendingSaveJson = "";
 static bool doSaveConfig = false;
 
-String readNvsBlob(Preferences& pref, const char* key, const String& fallback) {
+String readNvsBlob(Preferences &pref, const char *key, const String &fallback) {
     if (!pref.isKey(key)) {
         return fallback;
     }
     size_t len = pref.getBytesLength(key);
     if (len > 0) {
-        char* buf = (char*)malloc(len + 1);
+        char *buf = (char *)malloc(len + 1);
         if (buf) {
             pref.getBytes(key, buf, len);
             buf[len] = '\0';
@@ -47,13 +49,15 @@ void saveKeyboardToNvsLayout(String mac, String name) {
 }
 
 void saveKvmClientsToPreferences() {
+    bool fsLocked = log_manager_lock_flash(500);
     preferences.begin(NVS_NAMESPACE, false);
     JsonDocument doc;
     JsonArray docClients = doc.to<JsonArray>();
 
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         String mac = kvmClients[i].mac;
-        if (mac.length() == 0) continue;
+        if (mac.length() == 0)
+            continue;
         JsonObject client = docClients.add<JsonObject>();
         client["mac"] = mac;
         client["name"] = (kvmClients[i].name.length() > 0) ? kvmClients[i].name : "Paired Device";
@@ -61,9 +65,14 @@ void saveKvmClientsToPreferences() {
 
     String clientsJson;
     serializeJson(doc, clientsJson);
-    preferences.remove(NVS_KEY_CLIENTS);
-    preferences.putBytes(NVS_KEY_CLIENTS, clientsJson.c_str(), clientsJson.length() + 1);
+    String curClients = readNvsBlob(preferences, NVS_KEY_CLIENTS, "");
+    if (!curClients.equals(clientsJson)) {
+        preferences.putBytes(NVS_KEY_CLIENTS, clientsJson.c_str(), clientsJson.length() + 1);
+    }
     preferences.end();
+    if (fsLocked) {
+        log_manager_unlock_flash();
+    }
 
     logPrint("[NVS] 💾 Successfully saved %d KVM client(s) to preferences (%d bytes): %s",
              docClients.size(), clientsJson.length() + 1, clientsJson.c_str());
@@ -74,8 +83,10 @@ void syncOrphanBonds() {
     for (int b = numBonds - 1; b >= 0; b--) {
         NimBLEAddress bondAddr = NimBLEDevice::getBondedAddress(b);
         String mac = bondAddr.toString().c_str();
-        if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac)) continue;
-        if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac)) continue;
+        if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac))
+            continue;
+        if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac))
+            continue;
         bool found = false;
         for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
             if (kvmClients[k].mac.equals(mac)) {
@@ -106,6 +117,10 @@ String buildConfigJson() {
     doc["edgeTrans"] = g_edgeTransition;
     doc["langSwitch"] = g_languageSwitch;
     doc["textConv"] = g_textConverterEnabled ? 1 : 0;
+    doc["usbKA"] = g_foreignKeepAlive ? 1 : 0;
+    doc["log"] = g_littleFsLogEnabled ? 1 : 0;
+    doc["name"] = g_deviceNameSuffix.length() > 0 ? g_deviceNameSuffix : BLE_DEVICE_NAME_DEFAULT_SUFFIX;
+    doc["lock"] = g_lockMode;
     deserializeJson(doc["layouts"], layoutsJson);
     if (!doc["layouts"].is<JsonArray>()) {
         doc["layouts"].to<JsonArray>();
@@ -126,7 +141,7 @@ String buildConfigJson() {
     JsonArray clientsArr = doc["clients"].as<JsonArray>();
     for (JsonObject c : clientsArr) {
         String cMac = c["mac"] | "";
-        c["connected"] = (usbBoundMac.length() > 0 && cMac.equals(usbBoundMac));
+        c["connected"] = (usbBoundMac.length() > 0 && cMac.equals(usbBoundMac)) ? 1 : 0;
     }
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         bool isClientActive = kvmClients[i].active ||
@@ -137,7 +152,7 @@ String buildConfigJson() {
             for (JsonObject c : clientsArr) {
                 String cMac = c["mac"] | "";
                 if (cMac.equals(activeMac)) {
-                    c["connected"] = true;
+                    c["connected"] = 1;
                     exists = true;
                     break;
                 }
@@ -146,7 +161,7 @@ String buildConfigJson() {
                 JsonObject clientObj = clientsArr.add<JsonObject>();
                 clientObj["mac"] = activeMac;
                 clientObj["name"] = kvmClients[i].name.length() > 0 ? kvmClients[i].name : "Detected Device";
-                clientObj["connected"] = true;
+                clientObj["connected"] = 1;
             }
         }
     }
@@ -167,6 +182,12 @@ void loadConfiguration() {
     g_textConverterEnabled = preferences.getBool(NVS_KEY_TEXT_CONV, true);
     g_languageSwitch = preferences.getUChar(NVS_KEY_LANG_SWITCH, 0);
     g_edgeTransition = preferences.getString(NVS_KEY_EDGE_TRANS, "");
+    g_foreignKeepAlive = preferences.getBool(NVS_KEY_FOREIGN_KA, false);
+    g_littleFsLogEnabled = preferences.getBool(NVS_KEY_LOG_FS, true);
+    g_deviceNameSuffix = preferences.getString(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX);
+    if (g_deviceNameSuffix.length() == 0)
+        g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
+    g_lockMode = preferences.getUChar(NVS_KEY_LOCK_MODE, 0);
     String layoutsJson = readNvsBlob(preferences, NVS_KEY_LAYOUTS, "[]");
     String clientsJson = readNvsBlob(preferences, NVS_KEY_CLIENTS, "[]");
     preferences.end();
@@ -200,7 +221,7 @@ void loadConfiguration() {
             monitors[monitorCount].mac = screen["mac"] | "";
             monitors[monitorCount].os = screen["os"] | OS_WINDOWS;
             monitors[monitorCount].scale = screen["scale"] | 100;
-            monitors[monitorCount].isPrimary = screen["isPrimary"] | false;
+            monitors[monitorCount].isPrimary = (screen["isPrimary"] == 1);
             monitors[monitorCount].keepAlive = screen["keepAlive"] | 0;
             monitorCount++;
         }
@@ -212,22 +233,33 @@ void loadConfiguration() {
     int clientCount = 0;
     if (docClients.is<JsonArray>()) {
         KVMClient kvmClientsOld[MAX_SUPPORTED_KVM_CLIENTS];
-        for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) kvmClientsOld[i] = kvmClients[i];
+        for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++)
+            kvmClientsOld[i] = kvmClients[i];
 
-        for (JsonObject client : docClients.as<JsonArray>()) { 
-            if (clientCount >= MAX_SUPPORTED_KVM_CLIENTS) break;
+        for (JsonObject client : docClients.as<JsonArray>()) {
+            if (clientCount >= MAX_SUPPORTED_KVM_CLIENTS)
+                break;
             String mac = client["mac"] | "";
-            if (mac.length() == 0) continue;
-            if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac)) continue;
-            if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac)) continue;
+            if (mac.length() == 0)
+                continue;
+            if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac))
+                continue;
+            if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac))
+                continue;
             uint16_t conn_id = BLE_HS_CONN_HANDLE_NONE;
             bool active = false;
             bool isTurbo = false;
+            bool hidSubscribed = false;
+            uint8_t ledState = 0;
+            uint32_t lastParamUpdateMs = 0;
             for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
                 if (kvmClientsOld[k].mac.equals(mac)) {
                     conn_id = kvmClientsOld[k].conn_id;
                     active = kvmClientsOld[k].active;
                     isTurbo = kvmClientsOld[k].isTurbo;
+                    hidSubscribed = kvmClientsOld[k].hidSubscribed;
+                    ledState = kvmClientsOld[k].ledState;
+                    lastParamUpdateMs = kvmClientsOld[k].lastParamUpdateMs;
                     break;
                 }
             }
@@ -236,6 +268,9 @@ void loadConfiguration() {
             kvmClients[clientCount].conn_id = conn_id;
             kvmClients[clientCount].active = active;
             kvmClients[clientCount].isTurbo = isTurbo;
+            kvmClients[clientCount].hidSubscribed = hidSubscribed;
+            kvmClients[clientCount].ledState = ledState;
+            kvmClients[clientCount].lastParamUpdateMs = lastParamUpdateMs;
             clientCount++;
         }
         int i = clientCount;
@@ -245,10 +280,15 @@ void loadConfiguration() {
             kvmClients[i].conn_id = BLE_HS_CONN_HANDLE_NONE;
             kvmClients[i].active = false;
             kvmClients[i].isTurbo = false;
+            kvmClients[i].hidSubscribed = false;
+            kvmClients[i].isHandshaking = false;
+            kvmClients[i].ledState = 0;
+            kvmClients[i].lastParamUpdateMs = 0;
             i++;
         }
     }
-    for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) logPrint("    -> %s PC", kvmClients[k].mac.c_str());
+    for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++)
+        logPrint("    -> %s PC", kvmClients[k].mac.c_str());
     logPrint("Loaded %d monitors, %d KVM PC clients from granular NVS. Mouse: %s (%s) | Keyboard: %s (%s)",
              monitorCount, clientCount, targetMouseMac.c_str(), targetMouseName.c_str(), targetKeyboardMac.c_str(), targetKeyboardName.c_str());
     for (int m = 0; m < monitorCount; m++) {
@@ -262,71 +302,131 @@ void loadConfiguration() {
     }
     usb_device_check_detection();
     rebuildMacEdgeListRoutes();
+    log_manager_set_flash_enabled(g_littleFsLogEnabled);
 }
 
-void saveConfiguration(const String& jsonString) {
+void saveConfiguration(const String &jsonString) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, jsonString);
     if (err || !doc.is<JsonObject>()) {
         logPrint("[NVS ERROR] saveConfiguration failed: Invalid JSON or not an object!");
         return;
     }
+
+    String layoutsJson = "";
+    bool hasLayouts = doc["layouts"].is<JsonArray>();
+    if (hasLayouts) {
+        serializeJson(doc["layouts"], layoutsJson);
+    }
+    String clientsJson = "";
+    bool hasClients = doc["clients"].is<JsonArray>();
+    if (hasClients) {
+        serializeJson(doc["clients"], clientsJson);
+    }
+
+    // Coordinate with LittleFS background flusher and skip unchanged NVS blobs so multi-link BLE ISRs never hit INT_WDT!
+    bool fsLocked = log_manager_lock_flash(1000);
     preferences.begin(NVS_NAMESPACE, false);
+
     int actId = doc["activeLayoutId"] | 0;
-    if (actId > 0) {
+    if (actId > 0 && preferences.getInt(NVS_KEY_ACT_LAYOUT_ID, -1) != actId) {
         preferences.putInt(NVS_KEY_ACT_LAYOUT_ID, actId);
     }
     if (!doc["textConv"].isNull()) {
-        g_textConverterEnabled = (doc["textConv"] == 1 || doc["textConv"] == true);
-        preferences.putBool(NVS_KEY_TEXT_CONV, g_textConverterEnabled);
+        g_textConverterEnabled = (doc["textConv"] == 1);
+        if (!preferences.isKey(NVS_KEY_TEXT_CONV) || preferences.getBool(NVS_KEY_TEXT_CONV, true) != g_textConverterEnabled) {
+            preferences.putBool(NVS_KEY_TEXT_CONV, g_textConverterEnabled);
+        }
     }
     if (!doc["langSwitch"].isNull()) {
         g_languageSwitch = (uint8_t)(doc["langSwitch"] | 0);
-        preferences.putUChar(NVS_KEY_LANG_SWITCH, g_languageSwitch);
+        if (!preferences.isKey(NVS_KEY_LANG_SWITCH) || preferences.getUChar(NVS_KEY_LANG_SWITCH, 0) != g_languageSwitch) {
+            preferences.putUChar(NVS_KEY_LANG_SWITCH, g_languageSwitch);
+        }
     }
     if (!doc["edgeTrans"].isNull()) {
         g_edgeTransition = doc["edgeTrans"].as<String>();
-        preferences.putString(NVS_KEY_EDGE_TRANS, g_edgeTransition);
+        if (preferences.getString(NVS_KEY_EDGE_TRANS, "") != g_edgeTransition) {
+            preferences.putString(NVS_KEY_EDGE_TRANS, g_edgeTransition);
+        }
     }
-    if (doc["layouts"].is<JsonArray>()) {
-        String layoutsJson;
-        serializeJson(doc["layouts"], layoutsJson);
-        preferences.remove(NVS_KEY_LAYOUTS);
-        preferences.putBytes(NVS_KEY_LAYOUTS, layoutsJson.c_str(), layoutsJson.length() + 1);
+    if (!doc["usbKA"].isNull()) {
+        g_foreignKeepAlive = (doc["usbKA"] == 1);
+        if (!preferences.isKey(NVS_KEY_FOREIGN_KA) || preferences.getBool(NVS_KEY_FOREIGN_KA, false) != g_foreignKeepAlive) {
+            preferences.putBool(NVS_KEY_FOREIGN_KA, g_foreignKeepAlive);
+        }
     }
-    if (doc["clients"].is<JsonArray>()) {
-        String clientsJson;
-        serializeJson(doc["clients"], clientsJson);
-        preferences.remove(NVS_KEY_CLIENTS);
-        preferences.putBytes(NVS_KEY_CLIENTS, clientsJson.c_str(), clientsJson.length() + 1);
+    if (!doc["log"].isNull()) {
+        g_littleFsLogEnabled = (doc["log"] == 1);
+        if (!preferences.isKey(NVS_KEY_LOG_FS) || preferences.getBool(NVS_KEY_LOG_FS, true) != g_littleFsLogEnabled) {
+            preferences.putBool(NVS_KEY_LOG_FS, g_littleFsLogEnabled);
+        }
+    }
+    if (!doc["name"].isNull()) {
+        String newName = doc["name"].as<String>();
+        g_deviceNameSuffix = newName.length() == 0 ? BLE_DEVICE_NAME_DEFAULT_SUFFIX : newName;
+        if (preferences.getString(NVS_KEY_DEV_NAME, "") != g_deviceNameSuffix) {
+            preferences.putString(NVS_KEY_DEV_NAME, g_deviceNameSuffix);
+        }
+    }
+    if (!doc["lock"].isNull()) {
+        g_lockMode = (uint8_t)(doc["lock"] | 0);
+        if (!preferences.isKey(NVS_KEY_LOCK_MODE) || preferences.getUChar(NVS_KEY_LOCK_MODE, 0) != g_lockMode) {
+            preferences.putUChar(NVS_KEY_LOCK_MODE, g_lockMode);
+        }
+    }
+    if (hasLayouts) {
+        String curLayouts = readNvsBlob(preferences, NVS_KEY_LAYOUTS, "");
+        if (!curLayouts.equals(layoutsJson)) {
+            preferences.putBytes(NVS_KEY_LAYOUTS, layoutsJson.c_str(), layoutsJson.length() + 1);
+            vTaskDelay(1);
+        }
+    }
+    if (hasClients) {
+        String curClients = readNvsBlob(preferences, NVS_KEY_CLIENTS, "");
+        if (!curClients.equals(clientsJson)) {
+            preferences.putBytes(NVS_KEY_CLIENTS, clientsJson.c_str(), clientsJson.length() + 1);
+            vTaskDelay(1);
+        }
     }
     String mac = doc["mouseMac"] | "";
     if (mac.length() > 0) {
         targetMouseMac = mac;
-        preferences.putString(NVS_KEY_MOUSE_MAC, targetMouseMac);
+        if (preferences.getString(NVS_KEY_MOUSE_MAC, "") != targetMouseMac) {
+            preferences.putString(NVS_KEY_MOUSE_MAC, targetMouseMac);
+        }
     }
     String name = doc["mouseName"] | "";
     name.trim();
     if (name.length() > 0) {
         targetMouseName = name;
-        preferences.putString(NVS_KEY_MOUSE_NAME, targetMouseName);
+        if (preferences.getString(NVS_KEY_MOUSE_NAME, "") != targetMouseName) {
+            preferences.putString(NVS_KEY_MOUSE_NAME, targetMouseName);
+        }
     }
     String kbMac = doc["keyboardMac"] | "";
     if (kbMac.length() > 0) {
         targetKeyboardMac = kbMac;
-        preferences.putString(NVS_KEY_KB_MAC, targetKeyboardMac);
+        if (preferences.getString(NVS_KEY_KB_MAC, "") != targetKeyboardMac) {
+            preferences.putString(NVS_KEY_KB_MAC, targetKeyboardMac);
+        }
     }
     String kbName = doc["keyboardName"] | "";
     kbName.trim();
     if (kbName.length() > 0) {
         targetKeyboardName = kbName;
-        preferences.putString(NVS_KEY_KB_NAME, targetKeyboardName);
+        if (preferences.getString(NVS_KEY_KB_NAME, "") != targetKeyboardName) {
+            preferences.putString(NVS_KEY_KB_NAME, targetKeyboardName);
+        }
     }
     preferences.end();
-    logPrint("[NVS] Configuration successfully saved to separate NVS keys!");
+    if (fsLocked) {
+        log_manager_unlock_flash();
+    }
+    logPrint("[NVS] Configuration successfully saved to granular NVS keys!");
 }
 
-void scheduleSaveConfig(const String& json) {
+void scheduleSaveConfig(const String &json) {
     pendingSaveJson = json;
     doSaveConfig = true;
 }
@@ -336,15 +436,20 @@ void executePendingSave() {
         doSaveConfig = false;
         JsonDocument doc;
         if (!deserializeJson(doc, pendingSaveJson)) {
+            String prevActiveMac = (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount)
+                                       ? monitors[currentMonitorIndex].mac
+                                       : "";
+            String prevDevName = g_deviceNameSuffix;
             saveConfiguration(pendingSaveJson);
             loadConfiguration();
             syncOrphanBonds();
-            Serial.println("OK_SAVE");
-            if (configTxChar) {
-                String resp = "OK_SAVE\n";
-                configTxChar->setValue((const uint8_t*)resp.c_str(), resp.length());
-                configTxChar->notify();
+            onLayoutConfigurationUpdated(prevActiveMac);
+            sendConfigResponse("OK_SAVE");
+            if (!prevDevName.equals(g_deviceNameSuffix)) {
+                refreshBleDeviceName();
             }
+            updateKvmPowerAndRateProfiles("", true);
+            checkAndResumeAdvertising();
         }
         pendingSaveJson = "";
     }

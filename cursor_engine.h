@@ -20,6 +20,7 @@ void sendAbsoluteCoordinates(uint16_t connHandle, int monIndex, long targetGloba
 void calibrateFirstConnectedPcToCenter(String targetMac);
 void scheduleBootCalibration();
 void onBleClientHidSubscribed(const String &mac, NimBLECharacteristic *pChar);
+void onLayoutConfigurationUpdated(const String &preferredMac = "");
 bool isPcSwitchAllowed(uint8_t mouseButtons);
 void updateVirtualCursorAndSend(uint8_t buttons, int16_t dx, int16_t dy, int8_t scroll = 0, int8_t hScroll = 0);
 void processMouseRawEvent(const uint8_t *pData, size_t length);

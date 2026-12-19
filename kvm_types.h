@@ -6,9 +6,10 @@
 #include <NimBLEHIDDevice.h>
 #include "nimble/nimble/host/include/host/ble_gap.h"
 
-#define BLE_DEVICE_NAME "esp combo"
-#define BLE_WEB_SERVICE_NAME "esp"
-#define FIRMWARE_VERSION 108
+#define BLE_DEVICE_NAME_PREFIX "esp "
+#define BLE_DEVICE_NAME_DEFAULT_SUFFIX "test"
+#define BLE_DEVICE_NAME_MAX_SUFFIX_LEN 14
+#define FIRMWARE_VERSION 109
 #define KEEPALIVE_INTERVAL_SEC 60
 #define KEEPALIVE_INTERVAL_MS (KEEPALIVE_INTERVAL_SEC * 1000)
 #define KEYBOARD_LOG false
@@ -57,11 +58,21 @@ extern const char* NVS_KEY_KB_NAME;
 extern const char* NVS_KEY_TEXT_CONV;
 extern const char* NVS_KEY_LANG_SWITCH;
 extern const char* NVS_KEY_EDGE_TRANS;
+extern const char* NVS_KEY_FOREIGN_KA;
+extern const char* NVS_KEY_LOG_FS;
+extern const char* NVS_KEY_DEV_NAME;
+extern const char* NVS_KEY_LOCK_MODE;
 
 // Settings
 extern bool g_textConverterEnabled;
 extern uint8_t g_languageSwitch;
 extern String g_edgeTransition;
+extern bool g_foreignKeepAlive;
+extern bool g_littleFsLogEnabled;
+extern String g_deviceNameSuffix;
+extern uint8_t g_lockMode;
+
+String getFullBleDeviceName();
 
 enum os {
     OS_WINDOWS = 0,
@@ -93,7 +104,7 @@ extern int monitorCount;
 #define WEB_BLE_AUTH_PASSPHRASE     "esp32s3"        // Passphrase required for Web Bluetooth browser access
 
 #define CONN_HANDLE_USB_DEVICE      0xFFFE           // Virtual connection handle for wired USB-C PC/Mac
-#define MAX_SUPPORTED_KVM_CLIENTS 6 // 6 PCs + 1 Mouse + 1 Keyboard + 1 Web = 9 max NimBLE connections
+#define MAX_SUPPORTED_KVM_CLIENTS 10 // Saved KVM client slots in NVS (active BLE links still capped by maxAllowedPcConnections)
 struct KVMClient {
     uint16_t conn_id = BLE_HS_CONN_HANDLE_NONE;
     String mac = "";
@@ -155,7 +166,7 @@ extern bool isScanningForMice;
 // Web Bluetooth Auth & State
 extern bool isWebBleAuthenticated;
 extern String currentAuthNonce;
-extern uint32_t lastConfigActivityTime;
+extern volatile uint32_t lastConfigActivityTime;
 extern std::vector<String> bleCmdQueue;
 
 // Common KVM / BLE helpers
@@ -168,6 +179,10 @@ bool isKnownKvmClient(const String& mac);
 bool isAnyPcHandshaking();
 int getActiveLayoutPcCount();
 int getConnectedLayoutPcCount();
+int getLayoutBlePcCountByOs(int targetOs);
+int getConnectedLayoutBlePcCountByOs(int targetOs);
+String getKvmClientNameByMac(const String& mac);
+const char* getOsDisplayName(int os);
 bool isForeignUsbOverrideActive();
 bool isBoundlessModeActive();
 bool isConfigModeActive();

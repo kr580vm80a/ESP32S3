@@ -15,9 +15,13 @@ void log_manager_init();
 
 // Non-blocking (< 2 us) thread-safe append to RAM ring buffer (adds trailing '\n')
 void log_manager_append_line(const char* line);
+void log_manager_append_chunk(const char* data, size_t len, bool isFirst, bool isLast);
 
 // Synchronously flush all pending RAM ring buffer data to LittleFS (safe to call before reboot or log download)
 void log_manager_flush_sync();
+bool log_manager_lock_flash(uint32_t timeoutMs = 1000);
+void log_manager_unlock_flash();
+void log_manager_set_flash_enabled(bool enable);
 
 // List all log files sorted newest-first (ageRank ascending)
 std::vector<LogFileEntry> log_manager_list_files(size_t* outTotalBytes = nullptr, size_t* outUsedBytes = nullptr);
@@ -40,4 +44,5 @@ bool log_manager_is_time_synced();
 void log_manager_format_timestamp(char* outBuf, size_t outSize);
 void log_manager_set_ble_live(bool enable);
 bool log_manager_is_ble_live();
+size_t log_manager_ble_live_free_bytes();
 void log_manager_send_uart_tail();

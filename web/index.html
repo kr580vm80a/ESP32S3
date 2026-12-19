@@ -5371,6 +5371,8 @@
       }
     });
 
+    let sentBleCloseOnUnload = false;
+
     document.getElementById('btnConnectBT').addEventListener('click', async () => {
       if (activeConnectionType === 'bluetooth') {
         console.log('[BLE] Disconnecting by user request...');
@@ -5383,6 +5385,7 @@
 
       // If GATT link is already open from this tab, instantly request new challenge
       if (window.esp32BleDevice && window.esp32BleDevice.gatt && window.esp32BleDevice.gatt.connected && window.esp32BleRxChar && window.esp32BleTxChar) {
+        sentBleCloseOnUnload = false;
         console.log('[BLE] Reusing active GATT link, requesting new authentication challenge...');
         await sendESP32Command('GET_CHALLENGE\n');
         return;
@@ -5423,6 +5426,7 @@
           window.esp32BleTxChar.addEventListener('characteristicvaluechanged', handleBleNotification);
 
           // Initiate Challenge-Response authentication over Web Bluetooth
+          sentBleCloseOnUnload = false;
           console.log('[BLE] Requesting authentication challenge from ESP32...');
           await sendESP32Command('GET_CHALLENGE\n');
 
@@ -5441,37 +5445,25 @@
       }
     });
 
-    window.addEventListener('beforeunload', () => {
-      if (activeConnectionType === 'bluetooth') {
+    function sendBleCloseOnUnload() {
+      if (sentBleCloseOnUnload || activeConnectionType !== 'bluetooth') return;
+      sentBleCloseOnUnload = true;
+      if (window.esp32BleRxChar) {
         try {
-          if (window.esp32BleRxChar) {
-            const enc = new TextEncoder();
-            window.esp32BleRxChar.writeValueWithoutResponse(enc.encode('CLOSE_WEB\n'));
-          }
-        } catch(e) {}
-        if (window.esp32BleDevice && window.esp32BleDevice.gatt && window.esp32BleDevice.gatt.connected) {
-          try {
-            window.esp32BleDevice.gatt.disconnect();
-          } catch(e) {}
-        }
+          const enc = new TextEncoder();
+          window.esp32BleRxChar.writeValueWithoutResponse(enc.encode('CLOSE_WEB\n'));
+          return; // Do NOT call gatt.disconnect() synchronously here or browser aborts writeValueWithoutResponse!
+        } catch (e) {}
       }
-    });
+      if (window.esp32BleDevice && window.esp32BleDevice.gatt && window.esp32BleDevice.gatt.connected) {
+        try {
+          window.esp32BleDevice.gatt.disconnect();
+        } catch (e) {}
+      }
+    }
 
-    window.addEventListener('pagehide', () => {
-      if (activeConnectionType === 'bluetooth') {
-        try {
-          if (window.esp32BleRxChar) {
-            const enc = new TextEncoder();
-            window.esp32BleRxChar.writeValueWithoutResponse(enc.encode('CLOSE_WEB\n'));
-          }
-        } catch(e) {}
-        if (window.esp32BleDevice && window.esp32BleDevice.gatt && window.esp32BleDevice.gatt.connected) {
-          try {
-            window.esp32BleDevice.gatt.disconnect();
-          } catch(e) {}
-        }
-      }
-    });
+    window.addEventListener('beforeunload', sendBleCloseOnUnload);
+    window.addEventListener('pagehide', sendBleCloseOnUnload);
 
     function parseLayoutToScreens(layoutArray) {
       const scale = 0.12;

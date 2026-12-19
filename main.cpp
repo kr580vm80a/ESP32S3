@@ -31,10 +31,22 @@ const char* NVS_KEY_KB_NAME       = "keyboardName";
 const char* NVS_KEY_TEXT_CONV     = "textConv";
 const char* NVS_KEY_LANG_SWITCH   = "langSwitch";
 const char* NVS_KEY_EDGE_TRANS    = "edgeTrans";
+const char* NVS_KEY_FOREIGN_KA    = "usbKA";
+const char* NVS_KEY_LOG_FS        = "log";
+const char* NVS_KEY_DEV_NAME      = "name";
+const char* NVS_KEY_LOCK_MODE     = "lock";
 
 bool g_textConverterEnabled = true;
 uint8_t g_languageSwitch = 0; // 0 = Ctrl+Shift, 1 = Alt+Shift
 String g_edgeTransition = "";
+bool g_foreignKeepAlive = false;
+bool g_littleFsLogEnabled = true;
+String g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
+uint8_t g_lockMode = 0; // 0 = 1-tap locks all PCs (default), 1 = 1-tap active PC / double-tap all PCs
+
+String getFullBleDeviceName() {
+    return String(BLE_DEVICE_NAME_PREFIX) + (g_deviceNameSuffix.length() > 0 ? g_deviceNameSuffix : BLE_DEVICE_NAME_DEFAULT_SUFFIX);
+}
 
 String firstConnectedPcMac = "";
 bool isCalibrated = false;
@@ -82,7 +94,7 @@ String targetKeyboardName = "";
 bool kbConnected = false;
 bool doConnectKeyboard = false;
 
-uint32_t lastConfigActivityTime = 0;
+volatile uint32_t lastConfigActivityTime = 0;
 
 // Dual-Core FreeRTOS Input Queue Handle
 QueueHandle_t g_inputEventQueue = nullptr;
@@ -229,16 +241,74 @@ static void kvmEngineTask(void* pvParameters) {
     }
 }
 
+static SemaphoreHandle_t s_logMutex = nullptr;
+
 void logPrint(const char* format, ...) {
-    char buffer[408];
-    log_manager_format_timestamp(buffer, sizeof(buffer));
+    char buffer[410];
+    const size_t maxTextSize = sizeof(buffer) - 2; // Reserve 2 bytes for trailing "\r\n"
+    log_manager_format_timestamp(buffer, maxTextSize);
     size_t offset = strlen(buffer);
+
     va_list args;
     va_start(args, format);
-    vsnprintf(buffer + offset, sizeof(buffer) - offset, format, args);
+    va_list argsCopy;
+    va_copy(argsCopy, args);
+    int needed = vsnprintf(buffer + offset, maxTextSize - offset, format, args);
     va_end(args);
-    Serial.println(buffer);
+
+    if (needed >= 0 && (offset + (size_t)needed) >= maxTextSize) {
+        size_t msgLen = (size_t)needed;
+        char* dynMsg = (char*)malloc(msgLen + 1);
+        if (dynMsg) {
+            vsnprintf(dynMsg, msgLen + 1, format, argsCopy);
+            va_end(argsCopy);
+
+            bool locked = (s_logMutex && !xPortInIsrContext() && xSemaphoreTake(s_logMutex, pdMS_TO_TICKS(1000)) == pdTRUE);
+
+            // Stream long log lines as ONE unbroken line in <= 320-byte chunks (single timestamp at start,
+            // single '\n' at end) with backpressure so the 4 KB BLE Live ring buffer never overflows.
+            const size_t CHUNK_SIZE = 320;
+            for (size_t pos = 0; pos < msgLen; pos += CHUNK_SIZE) {
+                size_t partLen = (msgLen - pos > CHUNK_SIZE) ? CHUNK_SIZE : (msgLen - pos);
+                bool isFirst = (pos == 0);
+                bool isLast = (pos + partLen >= msgLen);
+
+                if (log_manager_is_ble_live() && !xPortInIsrContext()) {
+                    for (int w = 0; w < 10 && log_manager_ble_live_free_bytes() < 1024; w++) {
+                        vTaskDelay(pdMS_TO_TICKS(50));
+                    }
+                }
+
+                size_t chunkLen = 0;
+                if (isFirst) {
+                    memcpy(buffer + offset, dynMsg, partLen);
+                    chunkLen = offset + partLen;
+                } else {
+                    memcpy(buffer, dynMsg + pos, partLen);
+                    chunkLen = partLen;
+                }
+                log_manager_append_chunk(buffer, chunkLen, isFirst, isLast);
+                if (isLast) {
+                    buffer[chunkLen++] = '\r';
+                    buffer[chunkLen++] = '\n';
+                }
+                Serial.write((const uint8_t*)buffer, chunkLen);
+            }
+
+            if (locked) xSemaphoreGive(s_logMutex);
+            free(dynMsg);
+            return;
+        }
+    }
+    va_end(argsCopy);
+
+    size_t len = strlen(buffer);
+    bool locked = (s_logMutex && !xPortInIsrContext() && xSemaphoreTake(s_logMutex, pdMS_TO_TICKS(1000)) == pdTRUE);
     log_manager_append_line(buffer);
+    buffer[len] = '\r';
+    buffer[len + 1] = '\n';
+    Serial.write((const uint8_t*)buffer, len + 2);
+    if (locked) xSemaphoreGive(s_logMutex);
 }
 
 void setup() {
@@ -246,6 +316,7 @@ void setup() {
     Serial.begin(115200);
     delay(2000);
 
+    s_logMutex = xSemaphoreCreateMutex();
     log_manager_init();
     
     logPrint("--- ESP32 KVM Switcher Started (Firmware v%d) ---", FIRMWARE_VERSION);
@@ -257,6 +328,13 @@ void setup() {
 
     led_indicator_init();
     boot_button_init();
+
+    // Preload custom device name before USB & BLE initialization
+    preferences.begin(NVS_NAMESPACE, true);
+    g_deviceNameSuffix = preferences.getString(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX);
+    if (g_deviceNameSuffix.length() == 0) g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
+    preferences.end();
+
     usb_manager_init();
     loadConfiguration();
     

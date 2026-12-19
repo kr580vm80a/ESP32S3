@@ -71,8 +71,9 @@ static bool tryRestoreNoInitClockSnapshot(uint32_t& outMsOfDay) {
 
 static SemaphoreHandle_t s_fsMutex = nullptr;
 static bool   s_fsMounted = false;
+static bool   s_sessionFileCreated = false;
 static int    s_currentIdx = 1;
-static String s_currentName = "log_0001.txt";
+static String s_currentName = "";
 static size_t s_currentFileSize = 0;
 
 static const char* resetReasonToStr(esp_reset_reason_t r) {
@@ -189,8 +190,29 @@ static int advanceAndSaveNextLogIndex() {
 }
 
 // Must be called while holding s_fsMutex
+static void createSessionFileUnlocked(esp_reset_reason_t reason) {
+    if (!s_fsMounted || s_sessionFileCreated) return;
+    s_currentIdx = advanceAndSaveNextLogIndex();
+    s_currentName = makeLogName(s_currentIdx);
+    s_currentFileSize = 0;
+
+    String curPath = "/" + s_currentName;
+    File f = LittleFS.open(curPath, FILE_WRITE);
+    if (f) {
+        char hdr[160];
+        snprintf(hdr, sizeof(hdr),
+                 "=== SESSION %s | Firmware v%d | Reset Reason: %s (%d) ===\n",
+                 s_currentName.c_str(), FIRMWARE_VERSION, resetReasonToStr(reason), (int)reason);
+        s_currentFileSize = f.print(hdr);
+        f.close();
+    }
+    s_sessionFileCreated = true;
+    pruneOldLogsUnlocked();
+}
+
+// Must be called while holding s_fsMutex
 static void drainRingToFlashUnlocked() {
-    if (!s_fsMounted || !s_ringBuf) return;
+    if (!s_fsMounted || !s_ringBuf || !g_littleFsLogEnabled || !s_sessionFileCreated) return;
 
     static char chunk[1024];
     while (true) {
@@ -263,7 +285,7 @@ static void pushToBleLiveUnlocked(const char* data, size_t len) {
 
 static void drainBleLiveStream() {
     if (!s_bleLiveEnabled || s_isStreamingFile) return;
-    if (!isWebServiceModeActive() || !configTxChar || configTxChar->getSubscribedCount() == 0) {
+    if (!isWebServiceModeActive() || getWebClientConnHandle() == BLE_HS_CONN_HANDLE_NONE) {
         portENTER_CRITICAL(&s_ringMux);
         s_bleLiveEnabled = false;
         s_bleLiveHead = 0;
@@ -273,13 +295,22 @@ static void drainBleLiveStream() {
         return;
     }
 
-    static uint8_t outChunk[236];
-    int sentPackets = 0;
-    while (s_bleLiveEnabled && !s_isStreamingFile && sentPackets < 8) {
+    // Pop complete '\n'-terminated batches (up to 460 bytes, >= max 414-byte LIVE line)
+    // so sendWebBlePayload's mutex keeps every line atomic and never splices responses mid-line!
+    static uint8_t outChunk[460];
+    int sentBatches = 0;
+    while (s_bleLiveEnabled && !s_isStreamingFile && sentBatches < 6) {
         size_t toSend = 0;
         portENTER_CRITICAL(&s_ringMux);
         if (s_bleLiveUsed > 0) {
-            toSend = (s_bleLiveUsed < sizeof(outChunk)) ? s_bleLiveUsed : sizeof(outChunk);
+            size_t maxInspect = (s_bleLiveUsed < sizeof(outChunk)) ? s_bleLiveUsed : sizeof(outChunk);
+            size_t lastNewlineLen = 0;
+            for (size_t k = 0; k < maxInspect; k++) {
+                if (s_bleLiveBuf[(s_bleLiveTail + k) % s_bleLiveSize] == '\n') {
+                    lastNewlineLen = k + 1;
+                }
+            }
+            toSend = (lastNewlineLen > 0) ? lastNewlineLen : maxInspect;
             size_t firstPart = s_bleLiveSize - s_bleLiveTail;
             if (toSend <= firstPart) {
                 memcpy(outChunk, s_bleLiveBuf + s_bleLiveTail, toSend);
@@ -295,10 +326,10 @@ static void drainBleLiveStream() {
 
         if (toSend == 0) break;
 
-        configTxChar->setValue(outChunk, toSend);
-        configTxChar->notify();
-        sentPackets++;
-        vTaskDelay(pdMS_TO_TICKS(22));
+        if (!sendWebBlePayload(outChunk, toSend, 16)) {
+            break;
+        }
+        sentBatches++;
     }
 }
 
@@ -344,43 +375,50 @@ static void logFlushTask(void* pvParameters) {
     }
 }
 
-void log_manager_append_line(const char* line) {
-    if (!s_ringBuf || !line) return;
-    size_t len = strlen(line);
-    if (len == 0) return;
+void log_manager_append_chunk(const char* data, size_t len, bool isFirst, bool isLast) {
+    if (!data && !isLast) return;
 
     portENTER_CRITICAL(&s_ringMux);
-    size_t needed = len + 1; // +1 for '\n'
-    if (needed <= s_ringSize) {
+    size_t fsNeeded = len + (isLast ? 1 : 0);
+    if (g_littleFsLogEnabled && s_ringBuf && fsNeeded > 0 && fsNeeded <= s_ringSize) {
         // Drop oldest unread bytes in ring buffer only if overflow occurs
-        if (s_ringUsed + needed > s_ringSize) {
-            size_t drop = (s_ringUsed + needed) - s_ringSize;
+        if (s_ringUsed + fsNeeded > s_ringSize) {
+            size_t drop = (s_ringUsed + fsNeeded) - s_ringSize;
             s_ringTail = (s_ringTail + drop) % s_ringSize;
             s_ringUsed -= drop;
         }
-
-        // Copy line
-        size_t firstPart = s_ringSize - s_ringHead;
-        if (len <= firstPart) {
-            memcpy(s_ringBuf + s_ringHead, line, len);
-            s_ringHead = (s_ringHead + len) % s_ringSize;
-        } else {
-            memcpy(s_ringBuf + s_ringHead, line, firstPart);
-            memcpy(s_ringBuf, line + firstPart, len - firstPart);
-            s_ringHead = len - firstPart;
+        if (len > 0) {
+            size_t firstPart = s_ringSize - s_ringHead;
+            if (len <= firstPart) {
+                memcpy(s_ringBuf + s_ringHead, data, len);
+                s_ringHead = (s_ringHead + len) % s_ringSize;
+            } else {
+                memcpy(s_ringBuf + s_ringHead, data, firstPart);
+                memcpy(s_ringBuf, data + firstPart, len - firstPart);
+                s_ringHead = len - firstPart;
+            }
         }
-        // Append '\n'
-        s_ringBuf[s_ringHead] = '\n';
-        s_ringHead = (s_ringHead + 1) % s_ringSize;
-        s_ringUsed += needed;
+        if (isLast) {
+            s_ringBuf[s_ringHead] = '\n';
+            s_ringHead = (s_ringHead + 1) % s_ringSize;
+        }
+        s_ringUsed += fsNeeded;
     }
 
-    if (s_bleLiveEnabled && s_bleLiveBuf && (len + 6 <= s_bleLiveSize)) {
-        pushToBleLiveUnlocked("LIVE ", 5);
-        pushToBleLiveUnlocked(line, len);
-        pushToBleLiveUnlocked("\n", 1);
+    size_t bleNeeded = (isFirst ? 5 : 0) + len + (isLast ? 1 : 0);
+    if (s_bleLiveEnabled && s_bleLiveBuf && bleNeeded > 0 && bleNeeded <= s_bleLiveSize) {
+        if (isFirst) pushToBleLiveUnlocked("LIVE ", 5);
+        if (len > 0) pushToBleLiveUnlocked(data, len);
+        if (isLast) pushToBleLiveUnlocked("\n", 1);
     }
     portEXIT_CRITICAL(&s_ringMux);
+}
+
+void log_manager_append_line(const char* line) {
+    if (!line) return;
+    size_t len = strlen(line);
+    if (len == 0) return;
+    log_manager_append_chunk(line, len, true, true);
 }
 
 void log_manager_sync_time_ms(uint32_t msOfDay) {
@@ -426,17 +464,17 @@ void log_manager_set_ble_live(bool enable) {
         return;
     }
 
-    // Flush RAM ring to active session file and preload the recent ~2 KB tail so Live opens with context
+    // Flush RAM ring to active session file and preload the recent ~2 KB tail BEFORE enabling s_bleLiveEnabled
     log_manager_flush_sync();
 
     portENTER_CRITICAL(&s_ringMux);
+    s_bleLiveEnabled = false;
     s_bleLiveHead = 0;
     s_bleLiveTail = 0;
     s_bleLiveUsed = 0;
-    s_bleLiveEnabled = true;
     portEXIT_CRITICAL(&s_ringMux);
 
-    if (s_fsMounted && s_fsMutex && xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    if (s_fsMounted && s_sessionFileCreated && s_currentName.length() > 0 && s_fsMutex && xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
         File f = LittleFS.open("/" + s_currentName, FILE_READ);
         if (f) {
             size_t sz = f.size();
@@ -461,26 +499,35 @@ void log_manager_set_ble_live(bool enable) {
                 ln.replace("\r", "");
                 if (ln.length() > 0) {
                     portENTER_CRITICAL(&s_ringMux);
-                    if (s_bleLiveEnabled) {
-                        pushToBleLiveUnlocked("LIVE ", 5);
-                        pushToBleLiveUnlocked(ln.c_str(), ln.length());
-                        pushToBleLiveUnlocked("\n", 1);
-                    }
+                    pushToBleLiveUnlocked("LIVE ", 5);
+                    pushToBleLiveUnlocked(ln.c_str(), ln.length());
+                    pushToBleLiveUnlocked("\n", 1);
                     portEXIT_CRITICAL(&s_ringMux);
                 }
             }
         }
         xSemaphoreGive(s_fsMutex);
     }
+
+    portENTER_CRITICAL(&s_ringMux);
+    s_bleLiveEnabled = true;
+    portEXIT_CRITICAL(&s_ringMux);
 }
 
 bool log_manager_is_ble_live() {
     return s_bleLiveEnabled;
 }
 
+size_t log_manager_ble_live_free_bytes() {
+    portENTER_CRITICAL(&s_ringMux);
+    size_t freeBytes = (s_bleLiveBuf && s_bleLiveSize > s_bleLiveUsed) ? (s_bleLiveSize - s_bleLiveUsed) : 0;
+    portEXIT_CRITICAL(&s_ringMux);
+    return freeBytes;
+}
+
 void log_manager_send_uart_tail() {
     log_manager_flush_sync();
-    if (!s_fsMounted || !s_fsMutex) return;
+    if (!s_fsMounted || !s_sessionFileCreated || s_currentName.length() == 0 || !s_fsMutex) return;
     if (xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
         File f = LittleFS.open("/" + s_currentName, FILE_READ);
         if (f) {
@@ -547,37 +594,55 @@ void log_manager_init() {
 
     s_fsMutex = xSemaphoreCreateMutex();
 
+    // Load persisted LittleFS logging toggle before deciding whether to create a new session log file
+    Preferences cfgPrefs;
+    cfgPrefs.begin(NVS_NAMESPACE, true);
+    g_littleFsLogEnabled = cfgPrefs.getBool(NVS_KEY_LOG_FS, true);
+    cfgPrefs.end();
+
     // 2. Mount LittleFS on default "spiffs" partition (auto-formats on first ever boot)
     if (LittleFS.begin(true)) {
         s_fsMounted = true;
-        s_currentIdx = advanceAndSaveNextLogIndex();
-        s_currentName = makeLogName(s_currentIdx);
-        s_currentFileSize = 0;
-
-        String curPath = "/" + s_currentName;
-        File f = LittleFS.open(curPath, FILE_WRITE);
-        if (f) {
-            char hdr[160];
-            snprintf(hdr, sizeof(hdr),
-                     "=== SESSION %s | Firmware v%d | Reset Reason: %s (%d) ===\n",
-                     s_currentName.c_str(), FIRMWARE_VERSION, resetReasonToStr(reason), (int)reason);
-            s_currentFileSize = f.print(hdr);
-            f.close();
+        if (g_littleFsLogEnabled) {
+            createSessionFileUnlocked(reason);
+            drainRingToFlashUnlocked();
+        } else {
+            Preferences logPrefs;
+            logPrefs.begin(LOG_NVS_NAMESPACE, true);
+            int prevIdx = logPrefs.getInt(LOG_NVS_KEY_IDX, 1);
+            logPrefs.end();
+            s_currentIdx = (prevIdx >= 1 && prevIdx <= 9999) ? prevIdx : 1;
+            s_currentName = "";
+            s_sessionFileCreated = false;
         }
-
-        pruneOldLogsUnlocked();
-        drainRingToFlashUnlocked();
 
         // Low-priority background flusher on Core 1 (Priority 1 vs KVM Engine Priority 10, 8KB stack for LittleFS VFS)
         xTaskCreatePinnedToCore(logFlushTask, "log_flush", 8192, NULL, 1, NULL, 1);
 
-        logPrint("[LOGGER] LittleFS mounted (%u/%u KB used). Active session: %s (Reset: %s)",
+        logPrint("[LOGGER] LittleFS mounted (%u/%u KB used). Flash Logging: %s | Session: %s (Reset: %s)",
                  (unsigned)(LittleFS.usedBytes() / 1024),
                  (unsigned)(LittleFS.totalBytes() / 1024),
-                 s_currentName.c_str(),
+                 g_littleFsLogEnabled ? "ON" : "OFF",
+                 s_sessionFileCreated ? s_currentName.c_str() : "NONE",
                  resetReasonToStr(reason));
     } else {
         Serial.println("[LOGGER ERROR] Failed to mount LittleFS partition!");
+    }
+}
+
+void log_manager_set_flash_enabled(bool enable) {
+    g_littleFsLogEnabled = enable;
+    if (!enable) {
+        portENTER_CRITICAL(&s_ringMux);
+        s_ringHead = 0;
+        s_ringTail = 0;
+        s_ringUsed = 0;
+        portEXIT_CRITICAL(&s_ringMux);
+        return;
+    }
+    if (s_fsMounted && !s_sessionFileCreated && s_fsMutex && xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        createSessionFileUnlocked(esp_reset_reason());
+        xSemaphoreGive(s_fsMutex);
     }
 }
 
@@ -585,6 +650,17 @@ void log_manager_flush_sync() {
     if (!s_fsMounted || !s_fsMutex) return;
     if (xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
         drainRingToFlashUnlocked();
+        xSemaphoreGive(s_fsMutex);
+    }
+}
+
+bool log_manager_lock_flash(uint32_t timeoutMs) {
+    if (!s_fsMutex) return false;
+    return (xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+}
+
+void log_manager_unlock_flash() {
+    if (s_fsMutex) {
         xSemaphoreGive(s_fsMutex);
     }
 }
@@ -604,16 +680,12 @@ std::vector<LogFileEntry> log_manager_list_files(size_t* outTotalBytes, size_t* 
     return res;
 }
 
-static void sendDirectLine(const char* data, size_t len, bool isBleSource) {
+static bool sendDirectLine(const char* data, size_t len, bool isBleSource) {
     if (isBleSource) {
-        if (configTxChar && configTxChar->getSubscribedCount() > 0) {
-            configTxChar->setValue((const uint8_t*)data, len);
-            configTxChar->notify();
-            lastConfigActivityTime = millis();
-            vTaskDelay(pdMS_TO_TICKS(28));
-        }
+        return sendWebBlePayload((const uint8_t*)data, len, 14);
     } else {
         Serial.write((const uint8_t*)data, len);
+        return true;
     }
 }
 
@@ -654,47 +726,71 @@ void log_manager_stream_web_file(const String& requestedName, bool isBleSource) 
 
     size_t totalSize = f.size();
     s_isStreamingFile = true;
+
+    // Fit each Base64 LOG_DATA line cleanly inside a single GATT notification PDU for the active Web client's MTU
+    size_t rawChunkSize = 384;
+    if (isBleSource) {
+        uint16_t webConn = getWebClientConnHandle();
+        uint16_t peerMtu = (pServer && webConn != BLE_HS_CONN_HANDLE_NONE) ? pServer->getPeerMTU(webConn) : 247;
+        size_t maxGattPayload = (peerMtu > 23) ? min((size_t)(peerMtu - 3), (size_t)240) : 20;
+        // "LOG_DATA " (9) + base64 (4 * ceil(raw/3)) + "\n" (1) <= maxGattPayload
+        if (maxGattPayload >= 26) {
+            size_t maxB64Quad = (maxGattPayload - 10) / 4;
+            rawChunkSize = min((size_t)168, maxB64Quad * 3);
+        } else {
+            rawChunkSize = 12;
+        }
+    }
+
     char hdr[80];
     int hdrLen = snprintf(hdr, sizeof(hdr), "LOG_BEGIN %s %u\n", clean.c_str(), (unsigned)totalSize);
-    sendDirectLine(hdr, hdrLen, isBleSource);
+    bool streamOk = sendDirectLine(hdr, hdrLen, isBleSource);
 
-    // BLE: 168 raw bytes -> 224 Base64 chars -> 234-byte single GATT notification (fits <= 240 MTU)
-    // USB: 384 raw bytes -> 512 Base64 chars -> fast UART streaming without BLE delays
-    const size_t rawChunkSize = isBleSource ? 168 : 384;
-    static uint8_t rawBuf[384];
+    // Read LittleFS in 4 KB blocks to minimize SPI Flash cache stalls while BLE radio is active on Core 0
+    static uint8_t fsBlockBuf[4096];
     static unsigned char b64Buf[520];
     static char lineBuf[540];
     uint32_t chunkCount = 0;
 
-    while (f.available()) {
-        // Abort BLE transfer cleanly if client disconnected mid-download
-        if (isBleSource && (!configTxChar || configTxChar->getSubscribedCount() == 0)) {
-            break;
-        }
+    while (streamOk && f.available()) {
+        size_t blockBytes = f.read(fsBlockBuf, sizeof(fsBlockBuf));
+        if (blockBytes == 0) break;
 
-        size_t n = f.read(rawBuf, rawChunkSize);
-        if (n == 0) break;
+        for (size_t offset = 0; offset < blockBytes; offset += rawChunkSize) {
+            if (isBleSource && getWebClientConnHandle() == BLE_HS_CONN_HANDLE_NONE) {
+                streamOk = false;
+                break;
+            }
 
-        size_t olen = 0;
-        if (mbedtls_base64_encode(b64Buf, sizeof(b64Buf) - 1, &olen, rawBuf, n) == 0 && olen > 0) {
-            b64Buf[olen] = '\0';
-            int lineLen = snprintf(lineBuf, sizeof(lineBuf), "LOG_DATA %s\n", (const char*)b64Buf);
-            sendDirectLine(lineBuf, lineLen, isBleSource);
-        }
+            size_t n = min(rawChunkSize, blockBytes - offset);
+            size_t olen = 0;
+            if (mbedtls_base64_encode(b64Buf, sizeof(b64Buf) - 1, &olen, fsBlockBuf + offset, n) == 0 && olen > 0) {
+                b64Buf[olen] = '\0';
+                int lineLen = snprintf(lineBuf, sizeof(lineBuf), "LOG_DATA %s\n", (const char*)b64Buf);
+                if (!sendDirectLine(lineBuf, lineLen, isBleSource)) {
+                    streamOk = false;
+                    break;
+                }
+            }
 
-        chunkCount++;
-        if (!isBleSource && (chunkCount % 6 == 0)) {
-            lastConfigActivityTime = millis();
-            vTaskDelay(1); // Keep watchdog & KVM tasks responsive during large UART bursts
+            chunkCount++;
+            if (!isBleSource && (chunkCount % 6 == 0)) {
+                lastConfigActivityTime = millis();
+                vTaskDelay(1); // Keep watchdog & KVM tasks responsive during large UART bursts
+            }
         }
     }
 
     f.close();
     xSemaphoreGive(s_fsMutex);
 
-    char ftr[64];
-    int ftrLen = snprintf(ftr, sizeof(ftr), "LOG_END %s\n", clean.c_str());
-    sendDirectLine(ftr, ftrLen, isBleSource);
+    if (streamOk) {
+        char ftr[64];
+        int ftrLen = snprintf(ftr, sizeof(ftr), "LOG_END %s\n", clean.c_str());
+        sendDirectLine(ftr, ftrLen, isBleSource);
+    } else if (isBleSource) {
+        logPrint("[LOGGER] BLE log transfer '%s' aborted (sent %u chunks)", clean.c_str(), (unsigned)chunkCount);
+    }
     s_isStreamingFile = false;
 }
 

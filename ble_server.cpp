@@ -530,6 +530,7 @@ void activateWebServiceMode() {
 void deactivateWebServiceMode() {
     if (!g_webServiceActive) return;
     log_manager_set_ble_live(false);
+    resetBleCommandReceiver(true);
     g_webServiceActive = false;
     g_webClientConnected = false;
     g_webClientConnHandle = BLE_HS_CONN_HANDLE_NONE;
@@ -1587,7 +1588,7 @@ class SecurityCallbacks : public NimBLESecurityCallbacks {
 
                     if (connHandle < 16) s_pcLinkSetupMask &= ~(1UL << connHandle);
                     vTaskDelete(NULL);
-                }, "pcLinkSetupTask", 4096, setupParams, 1, NULL) != pdPASS) {
+                }, "pcLinkSetupTask", 6144, setupParams, 1, NULL) != pdPASS) {
                     s_pcLinkSetupMask &= ~(1UL << setupHandle);
                     delete setupParams;
                 }

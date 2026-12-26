@@ -49,8 +49,6 @@ extern QueueHandle_t g_inputEventQueue;
 // NVS Flash Storage Constants
 extern const char* NVS_NAMESPACE;
 extern const char* NVS_KEY_ACT_LAYOUT_ID;
-extern const char* NVS_KEY_LAYOUTS;
-extern const char* NVS_KEY_CLIENTS;
 extern const char* NVS_KEY_MOUSE_MAC;
 extern const char* NVS_KEY_MOUSE_NAME;
 extern const char* NVS_KEY_KB_MAC;

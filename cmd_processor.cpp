@@ -7,10 +7,57 @@
 #include "usb_device_engine.h"
 #include "log_manager.h"
 #include <ArduinoJson.h>
+#include <nvs.h>
 #include "mbedtls/sha256.h"
 
+static const size_t BLE_RX_BUFFER_MAX_BYTES = 32768;
 static String bleRxBuffer = "";
+static SemaphoreHandle_t s_bleCmdMutex = nullptr;
 static volatile uint16_t s_lastBleRxConnHandle = BLE_HS_CONN_HANDLE_NONE;
+
+static bool lockBleCmdMutex(uint32_t timeoutMs = 1000) {
+    if (!s_bleCmdMutex) {
+        s_bleCmdMutex = xSemaphoreCreateMutex();
+    }
+    if (!s_bleCmdMutex) return false;
+    return (xSemaphoreTake(s_bleCmdMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+}
+
+static void unlockBleCmdMutex() {
+    if (s_bleCmdMutex) {
+        xSemaphoreGive(s_bleCmdMutex);
+    }
+}
+
+void resetBleCommandReceiver(bool clearQueue) {
+    if (lockBleCmdMutex()) {
+        bleRxBuffer = "";
+        if (clearQueue) {
+            bleCmdQueue.clear();
+        }
+        unlockBleCmdMutex();
+    }
+}
+
+void enqueueBleCommand(const String& cmd) {
+    if (lockBleCmdMutex()) {
+        bleCmdQueue.push_back(cmd);
+        unlockBleCmdMutex();
+    }
+}
+
+bool dequeueBleCommand(String& outCmd) {
+    bool hasCmd = false;
+    if (lockBleCmdMutex(50)) {
+        if (!bleCmdQueue.empty()) {
+            outCmd = bleCmdQueue.front();
+            bleCmdQueue.erase(bleCmdQueue.begin());
+            hasCmd = true;
+        }
+        unlockBleCmdMutex();
+    }
+    return hasCmd;
+}
 
 void ConfigTxCallbacks::onSubscribe(NimBLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc, uint16_t subValue) {
     if (!isWebServiceModeActive()) return;
@@ -32,15 +79,28 @@ void ConfigRxCallbacks::onWrite(NimBLECharacteristic* pCharacteristic, ble_gap_c
     }
     std::string rxValue = pCharacteristic->getValue();
     if (rxValue.length() > 0) {
-        bleRxBuffer += String(rxValue.c_str());
-        while (bleRxBuffer.indexOf('\n') != -1) {
-            int newlineIdx = bleRxBuffer.indexOf('\n');
-            String completeCmd = bleRxBuffer.substring(0, newlineIdx);
-            bleRxBuffer = bleRxBuffer.substring(newlineIdx + 1);
-            completeCmd.trim();
-            if (completeCmd.length() > 0) {
-                bleCmdQueue.push_back(completeCmd);
+        bool overflowed = false;
+        if (lockBleCmdMutex()) {
+            if (bleRxBuffer.length() + rxValue.length() > BLE_RX_BUFFER_MAX_BYTES) {
+                bleRxBuffer = "";
+                overflowed = true;
+            } else {
+                bleRxBuffer.concat(rxValue.data(), rxValue.length());
+                while (bleRxBuffer.indexOf('\n') != -1) {
+                    int newlineIdx = bleRxBuffer.indexOf('\n');
+                    String completeCmd = bleRxBuffer.substring(0, newlineIdx);
+                    bleRxBuffer = bleRxBuffer.substring(newlineIdx + 1);
+                    completeCmd.trim();
+                    if (completeCmd.length() > 0) {
+                        bleCmdQueue.push_back(completeCmd);
+                    }
+                }
             }
+            unlockBleCmdMutex();
+        }
+        if (overflowed) {
+            logPrint("[BLE RX ERROR] Command buffer overflow (>%u bytes), resetting!", (unsigned)BLE_RX_BUFFER_MAX_BYTES);
+            sendConfigResponse("ERROR_SAVE PAYLOAD_TOO_LARGE");
         }
     }
 }
@@ -85,7 +145,7 @@ void processCommand(String input, bool isBleSource) {
         return;
     }
 
-    if (input.equalsIgnoreCase("PING")) {
+    if (input.equals("PING")) {
         sendConfigResponse("PONG");
         return;
     }
@@ -101,7 +161,8 @@ void processCommand(String input, bool isBleSource) {
             return;
         }
 
-        if (input.equalsIgnoreCase("GET_CHALLENGE") || input.equalsIgnoreCase("AUTH_CHALLENGE")) {
+        if (input.equals("GET_CHALLENGE")) {
+            resetBleCommandReceiver(false);
             char nonceBuf[17];
             uint32_t r1 = esp_random();
             uint32_t r2 = esp_random();
@@ -169,13 +230,15 @@ void processCommand(String input, bool isBleSource) {
         }
 
         if (expectedLen > 0 && (int)jsonStr.length() != expectedLen) {
-            logPrint("[SAVE CONFIG ERROR] Content-Length mismatch: received %d, expected %d", (int)jsonStr.length(), expectedLen);
-            sendConfigResponse("ERROR_SAVE Content-Length mismatch");
+            logPrint("[SAVE CONFIG ERROR] Byte-length mismatch: received %d, expected %d", (int)jsonStr.length(), expectedLen);
+            sendConfigResponse("ERROR_SAVE BAD_LENGTH");
             return;
         }
 
         if (jsonStr.startsWith("{") || jsonStr.startsWith("[")) {
             scheduleSaveConfig(jsonStr);
+        } else {
+            sendConfigResponse("ERROR_SAVE BAD_JSON");
         }
     } else if (input == "GET_CONFIG") {
         String unifiedJson = buildConfigJson();
@@ -237,19 +300,36 @@ void processCommand(String input, bool isBleSource) {
         String mName = preferences.getString(NVS_KEY_MOUSE_NAME, "");
         String kMac = preferences.getString(NVS_KEY_KB_MAC, "");
         String kName = preferences.getString(NVS_KEY_KB_NAME, "");
-        String layJson = readNvsBlob(preferences, NVS_KEY_LAYOUTS, "[]");
-        String cliJson = readNvsBlob(preferences, NVS_KEY_CLIENTS, "[]");
         preferences.end();
 
-        logPrint("--- [NVS FLASH DUMP] ---");
-        logPrint("Namespace: '%s'", NVS_NAMESPACE);
-        logPrint("  %s: %d", NVS_KEY_ACT_LAYOUT_ID, actId);
+        nvs_stats_t nvsStats = {};
+        bool hasNvsStats = (nvs_get_stats(NULL, &nvsStats) == ESP_OK);
+
+        size_t cfgFileSize = 0;
+        String cfgStatus = "";
+        String layJson = "[]";
+        String cliJson = "[]";
+        readConfigFileSummary(cfgFileSize, cfgStatus, layJson, cliJson);
+
+        logPrint("--- [NVS & LITTLEFS CONFIG DUMP] ---");
+        if (hasNvsStats) {
+            logPrint("NVS Partition Entries: %u/%u used (%u free) | Namespaces: %u",
+                     (unsigned)nvsStats.used_entries, (unsigned)nvsStats.total_entries,
+                     (unsigned)nvsStats.free_entries, (unsigned)nvsStats.namespace_count);
+        }
+        logPrint("NVS Namespace: '%s'", NVS_NAMESPACE);
+        logPrint("  %s: %d | name: 'esp %s' | lock: %u | langSwitch: %u | textConv: %d | usbKA: %d | log: %d | edgeTrans: '%s'",
+                 NVS_KEY_ACT_LAYOUT_ID, actId,
+                 g_deviceNameSuffix.c_str(), (unsigned)g_lockMode, (unsigned)g_languageSwitch,
+                 g_textConverterEnabled ? 1 : 0, g_foreignKeepAlive ? 1 : 0, g_littleFsLogEnabled ? 1 : 0,
+                 g_edgeTransition.c_str());
         logPrint("  %s: '%s' (%s)", NVS_KEY_MOUSE_MAC, mMac.c_str(), mName.c_str());
         logPrint("  %s: '%s' (%s)", NVS_KEY_KB_MAC, kMac.c_str(), kName.c_str());
-        logPrint("  %s (len %d): %s", NVS_KEY_LAYOUTS, layJson.length(), layJson.c_str());
-        logPrint("  %s (len %d): %s", NVS_KEY_CLIENTS, cliJson.length(), cliJson.c_str());
+        logPrint("LittleFS '/config.json': Status=%s | Size=%u bytes", cfgStatus.c_str(), (unsigned)cfgFileSize);
+        logPrint("  layouts (len %d): %s", layJson.length(), layJson.c_str());
+        logPrint("  clients (len %d): %s", cliJson.length(), cliJson.c_str());
         printBondedDevices();
-        logPrint("--- [END NVS FLASH DUMP] ---");
+        logPrint("--- [END NVS & LITTLEFS CONFIG DUMP] ---");
 
         logPrint("--- [CONNECTED DEVICES STATUS] ---");
         logPrint("[KVM Cursor Mode] %s | Foreign KeepAlive: %s",

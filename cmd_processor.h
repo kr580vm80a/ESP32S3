@@ -13,3 +13,7 @@ class ConfigTxCallbacks : public NimBLECharacteristicCallbacks {
 class ConfigRxCallbacks : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc) override;
 };
+
+void resetBleCommandReceiver(bool clearQueue = false);
+void enqueueBleCommand(const String& cmd);
+bool dequeueBleCommand(String& outCmd);

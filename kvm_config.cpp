@@ -4,26 +4,293 @@
 #include "usb_device_engine.h"
 #include "cursor_engine.h"
 #include "log_manager.h"
+#include <LittleFS.h>
 
+static const char* CONFIG_FS_PATH     = "/config.json";
+static const char* CONFIG_FS_TMP_PATH = "/config.tmp";
+
+static SemaphoreHandle_t s_configMutex = nullptr;
 static String pendingSaveJson = "";
-static bool doSaveConfig = false;
+static volatile bool doSaveConfig = false;
 
-String readNvsBlob(Preferences &pref, const char *key, const String &fallback) {
-    if (!pref.isKey(key)) {
-        return fallback;
+static bool lockConfigMutex(uint32_t timeoutMs = 3000) {
+    if (!s_configMutex) {
+        s_configMutex = xSemaphoreCreateMutex();
     }
-    size_t len = pref.getBytesLength(key);
-    if (len > 0) {
-        char *buf = (char *)malloc(len + 1);
-        if (buf) {
-            pref.getBytes(key, buf, len);
-            buf[len] = '\0';
-            String res = String(buf);
-            free(buf);
-            return res;
+    if (!s_configMutex) return false;
+    return (xSemaphoreTake(s_configMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+}
+
+static void unlockConfigMutex() {
+    if (s_configMutex) {
+        xSemaphoreGive(s_configMutex);
+    }
+}
+
+// Called inside log_manager_init() right after LittleFS mounts (before any concurrent tasks access FS)
+void recoverPendingConfigFileOnBoot() {
+    if (!log_manager_is_fs_mounted()) return;
+    if (!LittleFS.exists(CONFIG_FS_TMP_PATH)) return;
+
+    if (LittleFS.exists(CONFIG_FS_PATH)) {
+        LittleFS.remove(CONFIG_FS_TMP_PATH);
+        return;
+    }
+
+    // /config.json is missing while /config.tmp exists: verify /config.tmp and promote if valid JSON
+    File tmp = LittleFS.open(CONFIG_FS_TMP_PATH, FILE_READ);
+    bool validTmp = false;
+    if (tmp) {
+        size_t sz = tmp.size();
+        if (sz > 2 && sz <= 65536) {
+            char* buf = (char*)malloc(sz + 1);
+            if (buf) {
+                size_t rd = tmp.readBytes(buf, sz);
+                buf[rd] = '\0';
+                JsonDocument doc;
+                DeserializationError err = deserializeJson(doc, buf, rd);
+                if (!err && doc.is<JsonObject>()) {
+                    validTmp = true;
+                }
+                free(buf);
+            }
+        }
+        tmp.close();
+    }
+
+    if (validTmp && LittleFS.rename(CONFIG_FS_TMP_PATH, CONFIG_FS_PATH)) {
+        Serial.println("[CONFIG] Recovered verified /config.tmp -> /config.json on boot!");
+    } else {
+        LittleFS.remove(CONFIG_FS_TMP_PATH);
+    }
+}
+
+// Caller must hold s_configMutex
+static bool readConfigJsonDocUnlocked(JsonDocument& outDoc, bool* outExisted = nullptr, size_t* outSize = nullptr, String* outErr = nullptr) {
+    if (outExisted) *outExisted = false;
+    if (outSize) *outSize = 0;
+    if (outErr) *outErr = "";
+
+    if (!log_manager_is_fs_mounted()) {
+        if (outErr) *outErr = "FS_NOT_MOUNTED";
+        return false;
+    }
+
+    bool fsLocked = log_manager_lock_flash(2000);
+    if (!fsLocked) {
+        if (outErr) *outErr = "FS_LOCK_TIMEOUT";
+        return false;
+    }
+
+    if (!LittleFS.exists(CONFIG_FS_PATH)) {
+        log_manager_unlock_flash();
+        return false;
+    }
+
+    if (outExisted) *outExisted = true;
+    File f = LittleFS.open(CONFIG_FS_PATH, FILE_READ);
+    if (!f) {
+        log_manager_unlock_flash();
+        if (outErr) *outErr = "OPEN_FAILED";
+        return false;
+    }
+
+    size_t sz = f.size();
+    if (outSize) *outSize = sz;
+    if (sz == 0 || sz > 65536) {
+        f.close();
+        log_manager_unlock_flash();
+        if (outErr) *outErr = (sz == 0) ? "EMPTY_FILE" : "FILE_TOO_LARGE";
+        return false;
+    }
+
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) {
+        f.close();
+        log_manager_unlock_flash();
+        if (outErr) *outErr = "NO_MEMORY";
+        return false;
+    }
+
+    size_t rd = f.readBytes(buf, sz);
+    f.close();
+    log_manager_unlock_flash();
+    buf[rd] = '\0';
+
+    if (rd != sz) {
+        free(buf);
+        if (outErr) *outErr = "READ_INCOMPLETE";
+        return false;
+    }
+
+    DeserializationError err = deserializeJson(outDoc, buf, rd);
+    free(buf);
+    if (err || !outDoc.is<JsonObject>()) {
+        if (outErr) *outErr = err ? String(err.c_str()) : String("NOT_OBJECT");
+        logPrint("[CONFIG ERROR] Failed to parse %s (%u bytes): %s",
+                 CONFIG_FS_PATH, (unsigned)sz, err ? err.c_str() : "not an object");
+        return false;
+    }
+    return true;
+}
+
+// Caller must hold s_configMutex
+static bool writeConfigFileAtomicUnlocked(const String& newJson, String& outError) {
+    outError = "";
+    if (!log_manager_is_fs_mounted()) {
+        outError = "FS_NOT_MOUNTED";
+        return false;
+    }
+
+    bool fsLocked = log_manager_lock_flash(2500);
+    if (!fsLocked) {
+        outError = "FS_LOCK_TIMEOUT";
+        return false;
+    }
+
+    const size_t targetLen = newJson.length();
+    const uint8_t* targetBytes = (const uint8_t*)newJson.c_str();
+    uint8_t chunkBuf[512];
+
+    // 1. Byte-for-byte comparison with current /config.json to skip unnecessary flash erases
+    if (LittleFS.exists(CONFIG_FS_PATH)) {
+        File cur = LittleFS.open(CONFIG_FS_PATH, FILE_READ);
+        if (cur) {
+            if (cur.size() == targetLen) {
+                bool identical = true;
+                size_t pos = 0;
+                while (pos < targetLen) {
+                    size_t toRead = (targetLen - pos > sizeof(chunkBuf)) ? sizeof(chunkBuf) : (targetLen - pos);
+                    size_t rd = cur.read(chunkBuf, toRead);
+                    if (rd != toRead || memcmp(chunkBuf, targetBytes + pos, toRead) != 0) {
+                        identical = false;
+                        break;
+                    }
+                    pos += toRead;
+                }
+                cur.close();
+                if (identical) {
+                    log_manager_unlock_flash();
+                    logPrint("[CONFIG] %s unchanged (%u bytes) -> skipped flash write.", CONFIG_FS_PATH, (unsigned)targetLen);
+                    return true;
+                }
+            } else {
+                cur.close();
+            }
         }
     }
-    return fallback;
+
+    // 2. Ensure sufficient free space in LittleFS
+    size_t totalBytes = LittleFS.totalBytes();
+    size_t usedBytes = LittleFS.usedBytes();
+    size_t freeBytes = (totalBytes > usedBytes) ? (totalBytes - usedBytes) : 0;
+    if (freeBytes < targetLen + 4096) {
+        log_manager_unlock_flash();
+        outError = "FS_FULL";
+        logPrint("[CONFIG ERROR] Not enough LittleFS space (%u free, need %u)!", (unsigned)freeBytes, (unsigned)(targetLen + 4096));
+        return false;
+    }
+
+    // 3. Write new content to /config.tmp
+    if (LittleFS.exists(CONFIG_FS_TMP_PATH)) {
+        LittleFS.remove(CONFIG_FS_TMP_PATH);
+    }
+    File tmp = LittleFS.open(CONFIG_FS_TMP_PATH, FILE_WRITE);
+    if (!tmp) {
+        log_manager_unlock_flash();
+        outError = "TMP_OPEN_FAILED";
+        return false;
+    }
+    size_t written = tmp.write(targetBytes, targetLen);
+    tmp.flush();
+    tmp.close();
+    if (written != targetLen) {
+        LittleFS.remove(CONFIG_FS_TMP_PATH);
+        log_manager_unlock_flash();
+        outError = "WRITE_INCOMPLETE";
+        logPrint("[CONFIG ERROR] Incomplete write to %s (%u/%u bytes)!", CONFIG_FS_TMP_PATH, (unsigned)written, (unsigned)targetLen);
+        return false;
+    }
+
+    // 4. Read-back verification (byte-for-byte) of /config.tmp before replacing /config.json
+    File verify = LittleFS.open(CONFIG_FS_TMP_PATH, FILE_READ);
+    if (!verify || verify.size() != targetLen) {
+        if (verify) verify.close();
+        LittleFS.remove(CONFIG_FS_TMP_PATH);
+        log_manager_unlock_flash();
+        outError = "VERIFY_SIZE_MISMATCH";
+        return false;
+    }
+    size_t vPos = 0;
+    bool verifyOk = true;
+    while (vPos < targetLen) {
+        size_t toRead = (targetLen - vPos > sizeof(chunkBuf)) ? sizeof(chunkBuf) : (targetLen - vPos);
+        size_t rd = verify.read(chunkBuf, toRead);
+        if (rd != toRead || memcmp(chunkBuf, targetBytes + vPos, toRead) != 0) {
+            verifyOk = false;
+            break;
+        }
+        vPos += toRead;
+    }
+    verify.close();
+    if (!verifyOk) {
+        LittleFS.remove(CONFIG_FS_TMP_PATH);
+        log_manager_unlock_flash();
+        outError = "VERIFY_FAILED";
+        logPrint("[CONFIG ERROR] Read-back verification FAILED for %s!", CONFIG_FS_TMP_PATH);
+        return false;
+    }
+
+    // 5. Replace /config.json with verified /config.tmp
+    bool renamed = LittleFS.rename(CONFIG_FS_TMP_PATH, CONFIG_FS_PATH);
+    if (!renamed && LittleFS.exists(CONFIG_FS_PATH)) {
+        LittleFS.remove(CONFIG_FS_PATH);
+        renamed = LittleFS.rename(CONFIG_FS_TMP_PATH, CONFIG_FS_PATH);
+    }
+    log_manager_unlock_flash();
+
+    if (!renamed) {
+        outError = "RENAME_FAILED";
+        logPrint("[CONFIG ERROR] Failed to rename %s -> %s!", CONFIG_FS_TMP_PATH, CONFIG_FS_PATH);
+        return false;
+    }
+
+    logPrint("[CONFIG] 💾 Atomically saved & verified %s (%u bytes)", CONFIG_FS_PATH, (unsigned)targetLen);
+    return true;
+}
+
+bool readConfigFileSummary(size_t& outSize, String& outStatus, String& outLayoutsJson, String& outClientsJson) {
+    outSize = 0;
+    outLayoutsJson = "[]";
+    outClientsJson = "[]";
+    if (!lockConfigMutex(2000)) {
+        outStatus = "MUTEX_BUSY";
+        return false;
+    }
+    JsonDocument doc;
+    bool existed = false;
+    String parseErr = "";
+    bool ok = readConfigJsonDocUnlocked(doc, &existed, &outSize, &parseErr);
+    unlockConfigMutex();
+
+    if (!existed) {
+        outStatus = (parseErr.length() > 0) ? parseErr : "MISSING";
+        return false;
+    }
+    if (!ok) {
+        outStatus = "INVALID (" + parseErr + ")";
+        return false;
+    }
+    outStatus = "VALID";
+    if (doc["layouts"].is<JsonArray>()) {
+        outLayoutsJson = "";
+        serializeJson(doc["layouts"], outLayoutsJson);
+    }
+    if (doc["clients"].is<JsonArray>()) {
+        outClientsJson = "";
+        serializeJson(doc["clients"], outClientsJson);
+    }
+    return true;
 }
 
 void saveMouseToNvsLayout(String mac, String name) {
@@ -49,33 +316,36 @@ void saveKeyboardToNvsLayout(String mac, String name) {
 }
 
 void saveKvmClientsToPreferences() {
-    bool fsLocked = log_manager_lock_flash(500);
-    preferences.begin(NVS_NAMESPACE, false);
-    JsonDocument doc;
-    JsonArray docClients = doc.to<JsonArray>();
+    if (!lockConfigMutex(3000)) {
+        logPrint("[CONFIG ERROR] saveKvmClientsToPreferences timed out waiting for config mutex!");
+        return;
+    }
 
+    JsonDocument fileDoc;
+    if (!readConfigJsonDocUnlocked(fileDoc) || !fileDoc["layouts"].is<JsonArray>()) {
+        fileDoc.to<JsonObject>();
+        fileDoc["layouts"].to<JsonArray>();
+    }
+    JsonArray docClients = fileDoc["clients"].to<JsonArray>();
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         String mac = kvmClients[i].mac;
-        if (mac.length() == 0)
-            continue;
+        if (mac.length() == 0) continue;
         JsonObject client = docClients.add<JsonObject>();
         client["mac"] = mac;
         client["name"] = (kvmClients[i].name.length() > 0) ? kvmClients[i].name : "Paired Device";
     }
 
-    String clientsJson;
-    serializeJson(doc, clientsJson);
-    String curClients = readNvsBlob(preferences, NVS_KEY_CLIENTS, "");
-    if (!curClients.equals(clientsJson)) {
-        preferences.putBytes(NVS_KEY_CLIENTS, clientsJson.c_str(), clientsJson.length() + 1);
-    }
-    preferences.end();
-    if (fsLocked) {
-        log_manager_unlock_flash();
-    }
+    String newFileJson;
+    serializeJson(fileDoc, newFileJson);
+    String errStr = "";
+    bool ok = writeConfigFileAtomicUnlocked(newFileJson, errStr);
+    unlockConfigMutex();
 
-    logPrint("[NVS] 💾 Successfully saved %d KVM client(s) to preferences (%d bytes): %s",
-             docClients.size(), clientsJson.length() + 1, clientsJson.c_str());
+    if (ok) {
+        logPrint("[CONFIG] 💾 Saved %d KVM client(s) to %s", (int)docClients.size(), CONFIG_FS_PATH);
+    } else {
+        logPrint("[CONFIG ERROR] Failed saving KVM clients to %s: %s", CONFIG_FS_PATH, errStr.c_str());
+    }
 }
 
 void syncOrphanBonds() {
@@ -83,10 +353,8 @@ void syncOrphanBonds() {
     for (int b = numBonds - 1; b >= 0; b--) {
         NimBLEAddress bondAddr = NimBLEDevice::getBondedAddress(b);
         String mac = bondAddr.toString().c_str();
-        if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac))
-            continue;
-        if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac))
-            continue;
+        if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac)) continue;
+        if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac)) continue;
         bool found = false;
         for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
             if (kvmClients[k].mac.equals(mac)) {
@@ -108,9 +376,13 @@ String buildConfigJson() {
     String mouseName = preferences.getString(NVS_KEY_MOUSE_NAME, targetMouseName);
     String kbMac = preferences.getString(NVS_KEY_KB_MAC, targetKeyboardMac);
     String kbName = preferences.getString(NVS_KEY_KB_NAME, targetKeyboardName);
-    String layoutsJson = readNvsBlob(preferences, NVS_KEY_LAYOUTS, "[]");
-    String clientsJson = readNvsBlob(preferences, NVS_KEY_CLIENTS, "[]");
     preferences.end();
+
+    JsonDocument fileDoc;
+    if (lockConfigMutex(2500)) {
+        readConfigJsonDocUnlocked(fileDoc);
+        unlockConfigMutex();
+    }
 
     JsonDocument doc;
     doc["activeLayoutId"] = activeLayoutId;
@@ -121,13 +393,16 @@ String buildConfigJson() {
     doc["log"] = g_littleFsLogEnabled ? 1 : 0;
     doc["name"] = g_deviceNameSuffix.length() > 0 ? g_deviceNameSuffix : BLE_DEVICE_NAME_DEFAULT_SUFFIX;
     doc["lock"] = g_lockMode;
-    deserializeJson(doc["layouts"], layoutsJson);
-    if (!doc["layouts"].is<JsonArray>()) {
+
+    if (fileDoc["layouts"].is<JsonArray>()) {
+        doc["layouts"] = fileDoc["layouts"];
+    } else {
         doc["layouts"].to<JsonArray>();
     }
 
-    deserializeJson(doc["clients"], clientsJson);
-    if (!doc["clients"].is<JsonArray>()) {
+    if (fileDoc["clients"].is<JsonArray>()) {
+        doc["clients"] = fileDoc["clients"];
+    } else {
         doc["clients"].to<JsonArray>();
     }
 
@@ -185,20 +460,25 @@ void loadConfiguration() {
     g_foreignKeepAlive = preferences.getBool(NVS_KEY_FOREIGN_KA, false);
     g_littleFsLogEnabled = preferences.getBool(NVS_KEY_LOG_FS, true);
     g_deviceNameSuffix = preferences.getString(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX);
-    if (g_deviceNameSuffix.length() == 0)
+    if (g_deviceNameSuffix.length() == 0) {
         g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
+    }
     g_lockMode = preferences.getUChar(NVS_KEY_LOCK_MODE, 0);
-    String layoutsJson = readNvsBlob(preferences, NVS_KEY_LAYOUTS, "[]");
-    String clientsJson = readNvsBlob(preferences, NVS_KEY_CLIENTS, "[]");
     preferences.end();
 
-    JsonDocument docLayouts;
-    deserializeJson(docLayouts, layoutsJson);
+    JsonDocument fileDoc;
+    bool fileExisted = false;
+    size_t fileSize = 0;
+    if (lockConfigMutex(2500)) {
+        readConfigJsonDocUnlocked(fileDoc, &fileExisted, &fileSize);
+        unlockConfigMutex();
+    }
 
+    JsonArray layoutsArr = fileDoc["layouts"].as<JsonArray>();
     JsonArray screens;
-    if (docLayouts.is<JsonArray>() && docLayouts.size() > 0) {
-        JsonObject activeLayout = docLayouts[0].as<JsonObject>();
-        for (JsonObject l : docLayouts.as<JsonArray>()) {
+    if (layoutsArr && layoutsArr.size() > 0) {
+        JsonObject activeLayout = layoutsArr[0].as<JsonObject>();
+        for (JsonObject l : layoutsArr) {
             int lId = l["id"] | 0;
             if (lId == activeLayoutId) {
                 activeLayout = l;
@@ -211,6 +491,7 @@ void loadConfiguration() {
     monitorCount = 0;
     if (screens) {
         for (JsonObject screen : screens) {
+            if (monitorCount >= MAX_MONITORS) break;
             int defId = monitorCount + 1;
             monitors[monitorCount].id = screen["id"] | defId;
             monitors[monitorCount].name = screen["name"] | "";
@@ -227,25 +508,21 @@ void loadConfiguration() {
         }
     }
 
-    JsonDocument docClients;
-    deserializeJson(docClients, clientsJson);
-
+    JsonArray clientsArr = fileDoc["clients"].as<JsonArray>();
     int clientCount = 0;
-    if (docClients.is<JsonArray>()) {
-        KVMClient kvmClientsOld[MAX_SUPPORTED_KVM_CLIENTS];
-        for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++)
-            kvmClientsOld[i] = kvmClients[i];
+    KVMClient kvmClientsOld[MAX_SUPPORTED_KVM_CLIENTS];
+    for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+        kvmClientsOld[i] = kvmClients[i];
+    }
 
-        for (JsonObject client : docClients.as<JsonArray>()) {
-            if (clientCount >= MAX_SUPPORTED_KVM_CLIENTS)
-                break;
+    if (clientsArr) {
+        for (JsonObject client : clientsArr) {
+            if (clientCount >= MAX_SUPPORTED_KVM_CLIENTS) break;
             String mac = client["mac"] | "";
-            if (mac.length() == 0)
-                continue;
-            if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac))
-                continue;
-            if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac))
-                continue;
+            if (mac.length() == 0) continue;
+            if (targetMouseMac.length() > 0 && mac.equals(targetMouseMac)) continue;
+            if (targetKeyboardMac.length() > 0 && mac.equals(targetKeyboardMac)) continue;
+
             uint16_t conn_id = BLE_HS_CONN_HANDLE_NONE;
             bool active = false;
             bool isTurbo = false;
@@ -273,24 +550,27 @@ void loadConfiguration() {
             kvmClients[clientCount].lastParamUpdateMs = lastParamUpdateMs;
             clientCount++;
         }
-        int i = clientCount;
-        while (i < MAX_SUPPORTED_KVM_CLIENTS) {
-            kvmClients[i].mac = "";
-            kvmClients[i].name = "";
-            kvmClients[i].conn_id = BLE_HS_CONN_HANDLE_NONE;
-            kvmClients[i].active = false;
-            kvmClients[i].isTurbo = false;
-            kvmClients[i].hidSubscribed = false;
-            kvmClients[i].isHandshaking = false;
-            kvmClients[i].ledState = 0;
-            kvmClients[i].lastParamUpdateMs = 0;
-            i++;
-        }
     }
-    for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++)
+    for (int i = clientCount; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+        kvmClients[i].mac = "";
+        kvmClients[i].name = "";
+        kvmClients[i].conn_id = BLE_HS_CONN_HANDLE_NONE;
+        kvmClients[i].active = false;
+        kvmClients[i].isTurbo = false;
+        kvmClients[i].hidSubscribed = false;
+        kvmClients[i].isHandshaking = false;
+        kvmClients[i].ledState = 0;
+        kvmClients[i].lastParamUpdateMs = 0;
+    }
+
+    for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
         logPrint("    -> %s PC", kvmClients[k].mac.c_str());
-    logPrint("Loaded %d monitors, %d KVM PC clients from granular NVS. Mouse: %s (%s) | Keyboard: %s (%s)",
-             monitorCount, clientCount, targetMouseMac.c_str(), targetMouseName.c_str(), targetKeyboardMac.c_str(), targetKeyboardName.c_str());
+    }
+    logPrint("Loaded %d monitors, %d KVM PC clients from %s (%s, %u bytes). Mouse: %s (%s) | Keyboard: %s (%s)",
+             monitorCount, clientCount, CONFIG_FS_PATH,
+             fileExisted ? "OK" : "empty/new", (unsigned)fileSize,
+             targetMouseMac.c_str(), targetMouseName.c_str(),
+             targetKeyboardMac.c_str(), targetKeyboardName.c_str());
     for (int m = 0; m < monitorCount; m++) {
         logPrint("    -> Mon #%d [%s]: MAC=%s, OS=%s, KeepAlive=%s%s",
                  monitors[m].id,
@@ -305,152 +585,228 @@ void loadConfiguration() {
     log_manager_set_flash_enabled(g_littleFsLogEnabled);
 }
 
-void saveConfiguration(const String &jsonString) {
+bool saveConfiguration(const String& jsonString, String& outError) {
+    outError = "";
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, jsonString);
     if (err || !doc.is<JsonObject>()) {
-        logPrint("[NVS ERROR] saveConfiguration failed: Invalid JSON or not an object!");
-        return;
+        outError = "BAD_JSON";
+        logPrint("[CONFIG ERROR] saveConfiguration failed: Invalid JSON (%s)!", err ? err.c_str() : "not an object");
+        return false;
     }
 
-    String layoutsJson = "";
+    if (!lockConfigMutex(4000)) {
+        outError = "MUTEX_TIMEOUT";
+        return false;
+    }
+
     bool hasLayouts = doc["layouts"].is<JsonArray>();
-    if (hasLayouts) {
-        serializeJson(doc["layouts"], layoutsJson);
-    }
-    String clientsJson = "";
     bool hasClients = doc["clients"].is<JsonArray>();
-    if (hasClients) {
-        serializeJson(doc["clients"], clientsJson);
+    if (hasLayouts || hasClients) {
+        JsonDocument fileDoc;
+        if (!hasLayouts || !hasClients) {
+            readConfigJsonDocUnlocked(fileDoc);
+        }
+        if (hasLayouts) {
+            fileDoc["layouts"] = doc["layouts"];
+        } else if (!fileDoc["layouts"].is<JsonArray>()) {
+            fileDoc["layouts"].to<JsonArray>();
+        }
+        if (hasClients) {
+            fileDoc["clients"] = doc["clients"];
+        } else if (!fileDoc["clients"].is<JsonArray>()) {
+            fileDoc["clients"].to<JsonArray>();
+        }
+
+        String configFileJson;
+        serializeJson(fileDoc, configFileJson);
+        if (!writeConfigFileAtomicUnlocked(configFileJson, outError)) {
+            unlockConfigMutex();
+            return false;
+        }
     }
 
-    // Coordinate with LittleFS background flusher and skip unchanged NVS blobs so multi-link BLE ISRs never hit INT_WDT!
-    bool fsLocked = log_manager_lock_flash(1000);
-    preferences.begin(NVS_NAMESPACE, false);
+    if (!log_manager_lock_flash(2500)) {
+        outError = "NVS_LOCK_TIMEOUT";
+        unlockConfigMutex();
+        logPrint("[CONFIG ERROR] saveConfiguration failed: NVS flash lock timeout!");
+        return false;
+    }
+
+    if (!preferences.begin(NVS_NAMESPACE, false)) {
+        log_manager_unlock_flash();
+        outError = "NVS_OPEN_FAILED";
+        unlockConfigMutex();
+        logPrint("[CONFIG ERROR] saveConfiguration failed: Failed to open NVS namespace '%s'!", NVS_NAMESPACE);
+        return false;
+    }
+
+    bool nvsOk = true;
+    const char* failedKey = nullptr;
 
     int actId = doc["activeLayoutId"] | 0;
     if (actId > 0 && preferences.getInt(NVS_KEY_ACT_LAYOUT_ID, -1) != actId) {
-        preferences.putInt(NVS_KEY_ACT_LAYOUT_ID, actId);
+        if (preferences.putInt(NVS_KEY_ACT_LAYOUT_ID, actId) == 0) {
+            nvsOk = false;
+            failedKey = NVS_KEY_ACT_LAYOUT_ID;
+        }
     }
-    if (!doc["textConv"].isNull()) {
+    if (nvsOk && !doc["textConv"].isNull()) {
         g_textConverterEnabled = (doc["textConv"] == 1);
         if (!preferences.isKey(NVS_KEY_TEXT_CONV) || preferences.getBool(NVS_KEY_TEXT_CONV, true) != g_textConverterEnabled) {
-            preferences.putBool(NVS_KEY_TEXT_CONV, g_textConverterEnabled);
+            if (preferences.putBool(NVS_KEY_TEXT_CONV, g_textConverterEnabled) == 0) {
+                nvsOk = false;
+                failedKey = NVS_KEY_TEXT_CONV;
+            }
         }
     }
-    if (!doc["langSwitch"].isNull()) {
+    if (nvsOk && !doc["langSwitch"].isNull()) {
         g_languageSwitch = (uint8_t)(doc["langSwitch"] | 0);
         if (!preferences.isKey(NVS_KEY_LANG_SWITCH) || preferences.getUChar(NVS_KEY_LANG_SWITCH, 0) != g_languageSwitch) {
-            preferences.putUChar(NVS_KEY_LANG_SWITCH, g_languageSwitch);
+            if (preferences.putUChar(NVS_KEY_LANG_SWITCH, g_languageSwitch) == 0) {
+                nvsOk = false;
+                failedKey = NVS_KEY_LANG_SWITCH;
+            }
         }
     }
-    if (!doc["edgeTrans"].isNull()) {
+    if (nvsOk && !doc["edgeTrans"].isNull()) {
         g_edgeTransition = doc["edgeTrans"].as<String>();
-        if (preferences.getString(NVS_KEY_EDGE_TRANS, "") != g_edgeTransition) {
-            preferences.putString(NVS_KEY_EDGE_TRANS, g_edgeTransition);
+        if (!preferences.isKey(NVS_KEY_EDGE_TRANS) || preferences.getString(NVS_KEY_EDGE_TRANS, "") != g_edgeTransition) {
+            size_t written = preferences.putString(NVS_KEY_EDGE_TRANS, g_edgeTransition);
+            bool ok = (g_edgeTransition.length() > 0)
+                ? (written == g_edgeTransition.length())
+                : (preferences.isKey(NVS_KEY_EDGE_TRANS) && preferences.getString(NVS_KEY_EDGE_TRANS, "_err") == "");
+            if (!ok) {
+                nvsOk = false;
+                failedKey = NVS_KEY_EDGE_TRANS;
+            }
         }
     }
-    if (!doc["usbKA"].isNull()) {
+    if (nvsOk && !doc["usbKA"].isNull()) {
         g_foreignKeepAlive = (doc["usbKA"] == 1);
         if (!preferences.isKey(NVS_KEY_FOREIGN_KA) || preferences.getBool(NVS_KEY_FOREIGN_KA, false) != g_foreignKeepAlive) {
-            preferences.putBool(NVS_KEY_FOREIGN_KA, g_foreignKeepAlive);
+            if (preferences.putBool(NVS_KEY_FOREIGN_KA, g_foreignKeepAlive) == 0) {
+                nvsOk = false;
+                failedKey = NVS_KEY_FOREIGN_KA;
+            }
         }
     }
-    if (!doc["log"].isNull()) {
+    if (nvsOk && !doc["log"].isNull()) {
         g_littleFsLogEnabled = (doc["log"] == 1);
         if (!preferences.isKey(NVS_KEY_LOG_FS) || preferences.getBool(NVS_KEY_LOG_FS, true) != g_littleFsLogEnabled) {
-            preferences.putBool(NVS_KEY_LOG_FS, g_littleFsLogEnabled);
+            if (preferences.putBool(NVS_KEY_LOG_FS, g_littleFsLogEnabled) == 0) {
+                nvsOk = false;
+                failedKey = NVS_KEY_LOG_FS;
+            }
         }
     }
-    if (!doc["name"].isNull()) {
+    if (nvsOk && !doc["name"].isNull()) {
         String newName = doc["name"].as<String>();
         g_deviceNameSuffix = newName.length() == 0 ? BLE_DEVICE_NAME_DEFAULT_SUFFIX : newName;
         if (preferences.getString(NVS_KEY_DEV_NAME, "") != g_deviceNameSuffix) {
-            preferences.putString(NVS_KEY_DEV_NAME, g_deviceNameSuffix);
+            if (preferences.putString(NVS_KEY_DEV_NAME, g_deviceNameSuffix) != g_deviceNameSuffix.length()) {
+                nvsOk = false;
+                failedKey = NVS_KEY_DEV_NAME;
+            }
         }
     }
-    if (!doc["lock"].isNull()) {
+    if (nvsOk && !doc["lock"].isNull()) {
         g_lockMode = (uint8_t)(doc["lock"] | 0);
         if (!preferences.isKey(NVS_KEY_LOCK_MODE) || preferences.getUChar(NVS_KEY_LOCK_MODE, 0) != g_lockMode) {
-            preferences.putUChar(NVS_KEY_LOCK_MODE, g_lockMode);
-        }
-    }
-    if (hasLayouts) {
-        String curLayouts = readNvsBlob(preferences, NVS_KEY_LAYOUTS, "");
-        if (!curLayouts.equals(layoutsJson)) {
-            preferences.putBytes(NVS_KEY_LAYOUTS, layoutsJson.c_str(), layoutsJson.length() + 1);
-            vTaskDelay(1);
-        }
-    }
-    if (hasClients) {
-        String curClients = readNvsBlob(preferences, NVS_KEY_CLIENTS, "");
-        if (!curClients.equals(clientsJson)) {
-            preferences.putBytes(NVS_KEY_CLIENTS, clientsJson.c_str(), clientsJson.length() + 1);
-            vTaskDelay(1);
+            if (preferences.putUChar(NVS_KEY_LOCK_MODE, g_lockMode) == 0) {
+                nvsOk = false;
+                failedKey = NVS_KEY_LOCK_MODE;
+            }
         }
     }
     String mac = doc["mouseMac"] | "";
-    if (mac.length() > 0) {
+    if (nvsOk && mac.length() > 0) {
         targetMouseMac = mac;
         if (preferences.getString(NVS_KEY_MOUSE_MAC, "") != targetMouseMac) {
-            preferences.putString(NVS_KEY_MOUSE_MAC, targetMouseMac);
+            if (preferences.putString(NVS_KEY_MOUSE_MAC, targetMouseMac) != targetMouseMac.length()) {
+                nvsOk = false;
+                failedKey = NVS_KEY_MOUSE_MAC;
+            }
         }
     }
     String name = doc["mouseName"] | "";
     name.trim();
-    if (name.length() > 0) {
+    if (nvsOk && name.length() > 0) {
         targetMouseName = name;
         if (preferences.getString(NVS_KEY_MOUSE_NAME, "") != targetMouseName) {
-            preferences.putString(NVS_KEY_MOUSE_NAME, targetMouseName);
+            if (preferences.putString(NVS_KEY_MOUSE_NAME, targetMouseName) != targetMouseName.length()) {
+                nvsOk = false;
+                failedKey = NVS_KEY_MOUSE_NAME;
+            }
         }
     }
     String kbMac = doc["keyboardMac"] | "";
-    if (kbMac.length() > 0) {
+    if (nvsOk && kbMac.length() > 0) {
         targetKeyboardMac = kbMac;
         if (preferences.getString(NVS_KEY_KB_MAC, "") != targetKeyboardMac) {
-            preferences.putString(NVS_KEY_KB_MAC, targetKeyboardMac);
+            if (preferences.putString(NVS_KEY_KB_MAC, targetKeyboardMac) != targetKeyboardMac.length()) {
+                nvsOk = false;
+                failedKey = NVS_KEY_KB_MAC;
+            }
         }
     }
     String kbName = doc["keyboardName"] | "";
     kbName.trim();
-    if (kbName.length() > 0) {
+    if (nvsOk && kbName.length() > 0) {
         targetKeyboardName = kbName;
         if (preferences.getString(NVS_KEY_KB_NAME, "") != targetKeyboardName) {
-            preferences.putString(NVS_KEY_KB_NAME, targetKeyboardName);
+            if (preferences.putString(NVS_KEY_KB_NAME, targetKeyboardName) != targetKeyboardName.length()) {
+                nvsOk = false;
+                failedKey = NVS_KEY_KB_NAME;
+            }
         }
     }
     preferences.end();
-    if (fsLocked) {
-        log_manager_unlock_flash();
+    log_manager_unlock_flash();
+    unlockConfigMutex();
+
+    if (!nvsOk) {
+        outError = "NVS_WRITE_FAILED";
+        logPrint("[CONFIG ERROR] Failed to persist NVS key '%s'!", failedKey ? failedKey : "unknown");
+        return false;
     }
-    logPrint("[NVS] Configuration successfully saved to granular NVS keys!");
+
+    logPrint("[CONFIG] Scalar settings synced to NVS!");
+    return true;
 }
 
-void scheduleSaveConfig(const String &json) {
+void scheduleSaveConfig(const String& json) {
     pendingSaveJson = json;
     doSaveConfig = true;
 }
 
 void executePendingSave() {
-    if (doSaveConfig && pendingSaveJson.length() > 0) {
-        doSaveConfig = false;
-        JsonDocument doc;
-        if (!deserializeJson(doc, pendingSaveJson)) {
-            String prevActiveMac = (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount)
-                                       ? monitors[currentMonitorIndex].mac
-                                       : "";
-            String prevDevName = g_deviceNameSuffix;
-            saveConfiguration(pendingSaveJson);
-            loadConfiguration();
-            syncOrphanBonds();
-            onLayoutConfigurationUpdated(prevActiveMac);
-            sendConfigResponse("OK_SAVE");
-            if (!prevDevName.equals(g_deviceNameSuffix)) {
-                refreshBleDeviceName();
-            }
-            updateKvmPowerAndRateProfiles("", true);
-            checkAndResumeAdvertising();
-        }
-        pendingSaveJson = "";
+    if (!doSaveConfig) return;
+    doSaveConfig = false;
+    String jsonToSave = pendingSaveJson;
+    pendingSaveJson = "";
+    if (jsonToSave.length() == 0) {
+        sendConfigResponse("ERROR_SAVE EMPTY_PAYLOAD");
+        return;
     }
+
+    String prevActiveMac = (monitorCount > 0 && currentMonitorIndex >= 0 && currentMonitorIndex < monitorCount)
+                               ? monitors[currentMonitorIndex].mac
+                               : "";
+    String prevDevName = g_deviceNameSuffix;
+    String errReason = "";
+    if (!saveConfiguration(jsonToSave, errReason)) {
+        sendConfigResponse("ERROR_SAVE " + (errReason.length() > 0 ? errReason : String("WRITE_FAILED")));
+        return;
+    }
+
+    loadConfiguration();
+    syncOrphanBonds();
+    onLayoutConfigurationUpdated(prevActiveMac);
+    sendConfigResponse("OK_SAVE");
+    if (!prevDevName.equals(g_deviceNameSuffix)) {
+        refreshBleDeviceName();
+    }
+    updateKvmPowerAndRateProfiles("", true);
+    checkAndResumeAdvertising();
 }

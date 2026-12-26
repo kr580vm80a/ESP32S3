@@ -22,8 +22,6 @@ Preferences preferences;
 // NVS Flash Storage Constants
 const char* NVS_NAMESPACE = "kvm_config";
 const char* NVS_KEY_ACT_LAYOUT_ID = "actLayoutId";
-const char* NVS_KEY_LAYOUTS       = "layouts";
-const char* NVS_KEY_CLIENTS       = "clients";
 const char* NVS_KEY_MOUSE_MAC     = "mouseMac";
 const char* NVS_KEY_MOUSE_NAME    = "mouseName";
 const char* NVS_KEY_KB_MAC        = "keyboardMac";
@@ -363,10 +361,9 @@ void loop() {
 
     executePendingSave();
 
-    if (!bleCmdQueue.empty()) {
-        String cmd = bleCmdQueue.front();
-        bleCmdQueue.erase(bleCmdQueue.begin());
-        if (!cmd.equalsIgnoreCase("PING")) {
+    String cmd;
+    if (dequeueBleCommand(cmd)) {
+        if (!cmd.equals("PING")) {
             logPrint("[BLE RX CMD]: %s", cmd.c_str());
         }
         processCommand(cmd, true); // isBleSource = true (requires WEB_BLE_AUTH_PASSPHRASE)

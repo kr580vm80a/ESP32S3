@@ -19,6 +19,7 @@ void log_manager_append_chunk(const char* data, size_t len, bool isFirst, bool i
 
 // Synchronously flush all pending RAM ring buffer data to LittleFS (safe to call before reboot or log download)
 void log_manager_flush_sync();
+bool log_manager_is_fs_mounted();
 bool log_manager_lock_flash(uint32_t timeoutMs = 1000);
 void log_manager_unlock_flash();
 void log_manager_set_flash_enabled(bool enable);

@@ -1,5 +1,6 @@
 #include "log_manager.h"
 #include "kvm_types.h"
+#include "kvm_config.h"
 #include "ble_server.h"
 #include <LittleFS.h>
 #include <Preferences.h>
@@ -600,9 +601,17 @@ void log_manager_init() {
     g_littleFsLogEnabled = cfgPrefs.getBool(NVS_KEY_LOG_FS, true);
     cfgPrefs.end();
 
-    // 2. Mount LittleFS on default "spiffs" partition (auto-formats on first ever boot)
-    if (LittleFS.begin(true)) {
+    // 2. Mount LittleFS on default "spiffs" partition (try without format first to protect /config.json)
+    bool formattedNow = false;
+    bool mounted = LittleFS.begin(false);
+    if (!mounted) {
+        Serial.println("[LOGGER WARNING] LittleFS mount failed! Formatting partition (first boot or corrupted FS)...");
+        mounted = LittleFS.begin(true);
+        formattedNow = mounted;
+    }
+    if (mounted) {
         s_fsMounted = true;
+        recoverPendingConfigFileOnBoot();
         if (g_littleFsLogEnabled) {
             createSessionFileUnlocked(reason);
             drainRingToFlashUnlocked();
@@ -619,6 +628,9 @@ void log_manager_init() {
         // Low-priority background flusher on Core 1 (Priority 1 vs KVM Engine Priority 10, 8KB stack for LittleFS VFS)
         xTaskCreatePinnedToCore(logFlushTask, "log_flush", 8192, NULL, 1, NULL, 1);
 
+        if (formattedNow) {
+            logPrint("[LOGGER WARNING] ⚠️ LittleFS partition was FORMATTED on boot!");
+        }
         logPrint("[LOGGER] LittleFS mounted (%u/%u KB used). Flash Logging: %s | Session: %s (Reset: %s)",
                  (unsigned)(LittleFS.usedBytes() / 1024),
                  (unsigned)(LittleFS.totalBytes() / 1024),
@@ -628,6 +640,10 @@ void log_manager_init() {
     } else {
         Serial.println("[LOGGER ERROR] Failed to mount LittleFS partition!");
     }
+}
+
+bool log_manager_is_fs_mounted() {
+    return s_fsMounted;
 }
 
 void log_manager_set_flash_enabled(bool enable) {

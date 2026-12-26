@@ -1978,6 +1978,8 @@
       return false;
     }
 
+    let pendingSaveAckResolver = null;
+
     // --- Modular ESP32 Storage Function (Sends config to ESP32 Flash over USB or Bluetooth) ---
     async function saveESP32Config(configData) {
       updateJSON(); // Guarantee currentConfigJSON reflects active Canvas screens
@@ -1994,31 +1996,65 @@
           parsed.keyboardName = boundTargetKeyboardName || 'BLE Keyboard';
         }
         minifiedJson = JSON.stringify(parsed);
-      } catch(e) {}
+      } catch (e) {}
 
-      console.log(`[SAVE CONFIG LOG] Sending layout to ESP32 Flash (${minifiedJson.length} chars) over ${activeConnectionType.toUpperCase()}...`);
+      const isBle = (activeConnectionType === 'bluetooth' && (window.esp32BleRxChar || window.esp32BleDevice));
+      const isUsb = (activeConnectionType === 'usb' && window.esp32SerialPort && window.esp32SerialPort.writable);
+      if (!isBle && !isUsb) {
+        showToast('ESP32 is not connected! Please connect via USB or Bluetooth first.', 'error', 3500);
+        return false;
+      }
+
+      const byteLength = new TextEncoder().encode(minifiedJson).length;
+      const transportLabel = isBle ? 'Bluetooth' : 'USB';
+      console.log(`[SAVE CONFIG LOG] Sending layout to ESP32 Flash (${byteLength} bytes, ${minifiedJson.length} chars) over ${activeConnectionType.toUpperCase()}...`);
       console.log('[SAVE CONFIG PAYLOAD]:', minifiedJson);
 
-      if (activeConnectionType === 'bluetooth' && (window.esp32BleRxChar || window.esp32BleDevice)) {
-        try {
-          await sendESP32Command(`SAVE_CONFIG ${minifiedJson.length} ${minifiedJson}\n`);
-          console.log('[SAVE CONFIG SUCCESS] Config sent over BLE!');
-          showToast('Configuration saved to ESP32 Flash memory over Bluetooth!', 'success', 3500);
-        } catch (e) {
-          console.error('[SAVE CONFIG ERROR BLE]:', e);
-          showToast('Bluetooth transmission error: ' + e.message, 'error', 4000);
+      if (pendingSaveAckResolver) {
+        pendingSaveAckResolver({ ok: false, error: 'Superseded by newer save request' });
+        pendingSaveAckResolver = null;
+      }
+
+      let ackTimer = null;
+      const ackPromise = new Promise((resolve) => {
+        pendingSaveAckResolver = (res) => {
+          if (ackTimer) clearTimeout(ackTimer);
+          resolve(res);
+        };
+      });
+
+      try {
+        const txOk = await sendESP32Command(`SAVE_CONFIG ${byteLength} ${minifiedJson}\n`);
+        if (!txOk) {
+          pendingSaveAckResolver = null;
+          showToast(`${transportLabel} transmission failed while sending chunks to ESP32!`, 'error', 4500);
+          return false;
         }
-      } else if (activeConnectionType === 'usb' && window.esp32SerialPort && window.esp32SerialPort.writable) {
-        try {
-          await sendESP32Command(`SAVE_CONFIG ${minifiedJson.length} ${minifiedJson}\n`);
-          console.log('[SAVE CONFIG SUCCESS] Config sent over USB Serial!');
-          showToast('Configuration saved to ESP32 Flash memory over USB!', 'success', 3500);
-        } catch (e) {
-          console.error('[SAVE CONFIG ERROR USB]:', e);
-          showToast('Data transmission error to ESP32: ' + e.message, 'error', 4000);
+
+        ackTimer = setTimeout(() => {
+          if (pendingSaveAckResolver) {
+            const resolve = pendingSaveAckResolver;
+            pendingSaveAckResolver = null;
+            resolve({ ok: false, error: 'TIMEOUT (No confirmation from ESP32)' });
+          }
+        }, 8000);
+
+        const ack = await ackPromise;
+        if (ack.ok) {
+          console.log(`[SAVE CONFIG SUCCESS] ESP32 verified & confirmed save over ${transportLabel}!`);
+          showToast(`Configuration saved & verified in ESP32 Flash over ${transportLabel}!`, 'success', 3500);
+          return true;
+        } else {
+          console.error(`[SAVE CONFIG REJECTED]:`, ack.error);
+          showToast(`ESP32 failed to save configuration: ${ack.error}`, 'error', 5000);
+          return false;
         }
-      } else {
-        showToast('ESP32 is not connected! Please connect via USB or Bluetooth first.', 'error', 3500);
+      } catch (e) {
+        pendingSaveAckResolver = null;
+        if (ackTimer) clearTimeout(ackTimer);
+        console.error(`[SAVE CONFIG ERROR ${activeConnectionType.toUpperCase()}]:`, e);
+        showToast(`${transportLabel} transmission error: ` + e.message, 'error', 4500);
+        return false;
       }
     }
 
@@ -3909,8 +3945,9 @@
           throw new Error('Empty or invalid CONFIG string received');
         }
 
-        if (expectedLen > 0 && jsonStr.length !== expectedLen) {
-          throw new Error(`Content-Length mismatch: received ${jsonStr.length} chars, expected ${expectedLen} chars`);
+        const receivedByteLen = new TextEncoder().encode(jsonStr).length;
+        if (expectedLen > 0 && receivedByteLen !== expectedLen && jsonStr.length !== expectedLen) {
+          throw new Error(`Content-Length mismatch: received ${receivedByteLen} bytes, expected ${expectedLen} bytes`);
         }
 
         const doc = JSON.parse(jsonStr);
@@ -4135,6 +4172,19 @@
         setBoundKeyboardStatus(mac, name);
       } else if (line.startsWith('OK_SAVE')) {
         console.log(`[${source} SAVE LOG] ESP32 confirmed SAVE_CONFIG successful!`);
+        if (pendingSaveAckResolver) {
+          const resolve = pendingSaveAckResolver;
+          pendingSaveAckResolver = null;
+          resolve({ ok: true });
+        }
+      } else if (line.startsWith('ERROR_SAVE')) {
+        const errReason = line.substring(10).trim() || 'WRITE_FAILED';
+        console.error(`[${source} SAVE ERROR] ESP32 rejected SAVE_CONFIG:`, errReason);
+        if (pendingSaveAckResolver) {
+          const resolve = pendingSaveAckResolver;
+          pendingSaveAckResolver = null;
+          resolve({ ok: false, error: errReason });
+        }
       } else if (line.startsWith('CHALLENGE ')) {
         const nonce = line.substring(10).trim();
         console.log(`[${source} AUTH] Received challenge nonce from ESP32:`, nonce);
@@ -5086,7 +5136,7 @@
       
       // If a new response header arrives over BLE while buffer holds un-terminated old data, flush the stale buffer!
       if (bleNotifyBuffer.length > 0 && (chunkStr.startsWith('ERROR_WEB_DISABLED') ||
-          (!logDownloadState.active && !bleLiveStreamActive && (chunkStr.startsWith('CONFIG ') || chunkStr.startsWith('MICE ') || chunkStr.startsWith('OK_') || chunkStr.startsWith('TARGET_'))))) {
+          (!logDownloadState.active && !bleLiveStreamActive && (chunkStr.startsWith('CONFIG ') || chunkStr.startsWith('MICE ') || chunkStr.startsWith('OK_') || chunkStr.startsWith('ERROR_SAVE') || chunkStr.startsWith('TARGET_'))))) {
         console.warn('[BLE NOTIFY FLUSH] Flushed un-terminated stale buffer:', bleNotifyBuffer.length, 'chars');
         bleNotifyBuffer = '';
       }
@@ -5136,8 +5186,10 @@
                 console.warn('[BLE TX CHUNK RETRY] Retrying with writeValue:', err);
                 try {
                   await window.esp32BleRxChar.writeValue(chunk);
-                } catch(e2) {
-                  console.error('[BLE TX CHUNK FAILED]:', e2);
+                } catch (e2) {
+                  console.error('[BLE TX CHUNK FAILED] Aborting command transmission:', e2);
+                  resolve(false);
+                  return;
                 }
               }
               await new Promise(r => setTimeout(r, 15)); // Inter-packet delay for flow control
@@ -5284,6 +5336,11 @@
     async function disconnectAllChannels() {
       stopBleHeartbeat();
       abortLogDownload('', false);
+      if (pendingSaveAckResolver) {
+        const resolve = pendingSaveAckResolver;
+        pendingSaveAckResolver = null;
+        resolve({ ok: false, error: 'DISCONNECTED' });
+      }
       bleLiveStreamActive = false;
       esp32ClockSynced = false;
       activeConnectionType = 'none';

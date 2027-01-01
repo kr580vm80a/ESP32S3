@@ -965,3 +965,40 @@ int log_manager_clear_all() {
     }
     return deletedCount;
 }
+
+bool log_manager_factory_reset_storage() {
+    g_littleFsLogEnabled = false;
+    s_bleLiveEnabled = false;
+
+    portENTER_CRITICAL(&s_ringMux);
+    s_ringHead = 0;
+    s_ringTail = 0;
+    s_ringUsed = 0;
+    s_bleLiveHead = 0;
+    s_bleLiveTail = 0;
+    s_bleLiveUsed = 0;
+    portEXIT_CRITICAL(&s_ringMux);
+
+    bool locked = (s_fsMutex && xSemaphoreTake(s_fsMutex, pdMS_TO_TICKS(3000)) == pdTRUE);
+    if (s_fsMounted) {
+        LittleFS.end();
+        s_fsMounted = false;
+    }
+    s_sessionFileCreated = false;
+    s_currentIdx = 0;
+    s_currentName = "";
+    s_currentFileSize = 0;
+
+    bool formatted = LittleFS.format();
+
+    Preferences logPrefs;
+    if (logPrefs.begin(LOG_NVS_NAMESPACE, false)) {
+        logPrefs.clear();
+        logPrefs.end();
+    }
+
+    if (locked) {
+        xSemaphoreGive(s_fsMutex);
+    }
+    return formatted;
+}

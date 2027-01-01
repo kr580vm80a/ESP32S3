@@ -4,7 +4,9 @@
 #include "usb_device_engine.h"
 #include "cursor_engine.h"
 #include "log_manager.h"
+#include "led_indicator.h"
 #include <LittleFS.h>
+#include <sys/stat.h>
 
 static const char* CONFIG_FS_PATH     = "/config.json";
 static const char* CONFIG_FS_TMP_PATH = "/config.tmp";
@@ -27,12 +29,26 @@ static void unlockConfigMutex() {
     }
 }
 
+// Silent POSIX stat() check on mounted LittleFS ("/littlefs/...") to avoid vfs_api.cpp open() ESP_LOGE noise
+static bool fsFileExistsSilent(const char* relPath) {
+    if (!relPath || !log_manager_is_fs_mounted()) return false;
+    char fullPath[64];
+    snprintf(fullPath, sizeof(fullPath), "/littlefs%s%s", (relPath[0] == '/') ? "" : "/", relPath);
+    struct stat st;
+    return (stat(fullPath, &st) == 0);
+}
+
+// Silent NVS string getter to avoid Preferences.cpp NOT_FOUND ESP_LOGE noise when key hasn't been written yet
+static String nvsGetStringSilent(const char* key, const String& defaultVal = "") {
+    return preferences.isKey(key) ? preferences.getString(key, defaultVal) : defaultVal;
+}
+
 // Called inside log_manager_init() right after LittleFS mounts (before any concurrent tasks access FS)
 void recoverPendingConfigFileOnBoot() {
     if (!log_manager_is_fs_mounted()) return;
-    if (!LittleFS.exists(CONFIG_FS_TMP_PATH)) return;
+    if (!fsFileExistsSilent(CONFIG_FS_TMP_PATH)) return;
 
-    if (LittleFS.exists(CONFIG_FS_PATH)) {
+    if (fsFileExistsSilent(CONFIG_FS_PATH)) {
         LittleFS.remove(CONFIG_FS_TMP_PATH);
         return;
     }
@@ -82,7 +98,7 @@ static bool readConfigJsonDocUnlocked(JsonDocument& outDoc, bool* outExisted = n
         return false;
     }
 
-    if (!LittleFS.exists(CONFIG_FS_PATH)) {
+    if (!fsFileExistsSilent(CONFIG_FS_PATH)) {
         log_manager_unlock_flash();
         return false;
     }
@@ -153,7 +169,7 @@ static bool writeConfigFileAtomicUnlocked(const String& newJson, String& outErro
     uint8_t chunkBuf[512];
 
     // 1. Byte-for-byte comparison with current /config.json to skip unnecessary flash erases
-    if (LittleFS.exists(CONFIG_FS_PATH)) {
+    if (fsFileExistsSilent(CONFIG_FS_PATH)) {
         File cur = LittleFS.open(CONFIG_FS_PATH, FILE_READ);
         if (cur) {
             if (cur.size() == targetLen) {
@@ -192,7 +208,7 @@ static bool writeConfigFileAtomicUnlocked(const String& newJson, String& outErro
     }
 
     // 3. Write new content to /config.tmp
-    if (LittleFS.exists(CONFIG_FS_TMP_PATH)) {
+    if (fsFileExistsSilent(CONFIG_FS_TMP_PATH)) {
         LittleFS.remove(CONFIG_FS_TMP_PATH);
     }
     File tmp = LittleFS.open(CONFIG_FS_TMP_PATH, FILE_WRITE);
@@ -243,7 +259,7 @@ static bool writeConfigFileAtomicUnlocked(const String& newJson, String& outErro
 
     // 5. Replace /config.json with verified /config.tmp
     bool renamed = LittleFS.rename(CONFIG_FS_TMP_PATH, CONFIG_FS_PATH);
-    if (!renamed && LittleFS.exists(CONFIG_FS_PATH)) {
+    if (!renamed && fsFileExistsSilent(CONFIG_FS_PATH)) {
         LittleFS.remove(CONFIG_FS_PATH);
         renamed = LittleFS.rename(CONFIG_FS_TMP_PATH, CONFIG_FS_PATH);
     }
@@ -327,6 +343,7 @@ void saveKvmClientsToPreferences() {
         fileDoc["layouts"].to<JsonArray>();
     }
     JsonArray docClients = fileDoc["clients"].to<JsonArray>();
+    bool clientsLocked = lockKvmClients(300);
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         String mac = kvmClients[i].mac;
         if (mac.length() == 0) continue;
@@ -334,6 +351,7 @@ void saveKvmClientsToPreferences() {
         client["mac"] = mac;
         client["name"] = (kvmClients[i].name.length() > 0) ? kvmClients[i].name : "Paired Device";
     }
+    if (clientsLocked) unlockKvmClients();
 
     String newFileJson;
     serializeJson(fileDoc, newFileJson);
@@ -369,22 +387,56 @@ void syncOrphanBonds() {
     }
 }
 
-String buildConfigJson() {
-    preferences.begin(NVS_NAMESPACE, true);
-    int activeLayoutId = preferences.getInt(NVS_KEY_ACT_LAYOUT_ID, 1);
-    String mouseMac = preferences.getString(NVS_KEY_MOUSE_MAC, targetMouseMac);
-    String mouseName = preferences.getString(NVS_KEY_MOUSE_NAME, targetMouseName);
-    String kbMac = preferences.getString(NVS_KEY_KB_MAC, targetKeyboardMac);
-    String kbName = preferences.getString(NVS_KEY_KB_NAME, targetKeyboardName);
-    preferences.end();
+bool buildConfigJson(String& outJson, String& outError) {
+    outJson = "";
+    outError = "";
 
-    JsonDocument fileDoc;
-    if (lockConfigMutex(2500)) {
-        readConfigJsonDocUnlocked(fileDoc);
-        unlockConfigMutex();
+    if (!lockConfigMutex(3000)) {
+        outError = "MUTEX_TIMEOUT";
+        logPrint("[CONFIG ERROR] GET_CONFIG failed: config mutex timeout!");
+        return false;
     }
 
+    if (!log_manager_lock_flash(2500)) {
+        unlockConfigMutex();
+        outError = "NVS_LOCK_TIMEOUT";
+        logPrint("[CONFIG ERROR] GET_CONFIG failed: NVS flash lock timeout!");
+        return false;
+    }
+
+    if (!preferences.begin(NVS_NAMESPACE, true)) {
+        log_manager_unlock_flash();
+        unlockConfigMutex();
+        outError = "NVS_OPEN_FAILED";
+        logPrint("[CONFIG ERROR] GET_CONFIG failed: cannot open NVS namespace '%s'!", NVS_NAMESPACE);
+        return false;
+    }
+
+    int activeLayoutId = preferences.getInt(NVS_KEY_ACT_LAYOUT_ID, 1);
+    String mouseMac = nvsGetStringSilent(NVS_KEY_MOUSE_MAC, targetMouseMac);
+    String mouseName = nvsGetStringSilent(NVS_KEY_MOUSE_NAME, targetMouseName);
+    String kbMac = nvsGetStringSilent(NVS_KEY_KB_MAC, targetKeyboardMac);
+    String kbName = nvsGetStringSilent(NVS_KEY_KB_NAME, targetKeyboardName);
+    preferences.end();
+    log_manager_unlock_flash();
+
     JsonDocument doc;
+    bool fileExisted = false;
+    size_t fileSize = 0;
+    String fileErr = "";
+    bool readOk = readConfigJsonDocUnlocked(doc, &fileExisted, &fileSize, &fileErr);
+    unlockConfigMutex();
+
+    if (!readOk) {
+        if (fileExisted || fileErr.length() > 0) {
+            outError = (fileErr.length() > 0) ? fileErr : String("FS_READ_FAILED");
+            logPrint("[CONFIG ERROR] GET_CONFIG aborted to protect layout: failed reading %s (%s)",
+                     CONFIG_FS_PATH, outError.c_str());
+            return false;
+        }
+        doc.to<JsonObject>();
+    }
+
     doc["activeLayoutId"] = activeLayoutId;
     doc["edgeTrans"] = g_edgeTransition;
     doc["langSwitch"] = g_languageSwitch;
@@ -394,15 +446,10 @@ String buildConfigJson() {
     doc["name"] = g_deviceNameSuffix.length() > 0 ? g_deviceNameSuffix : BLE_DEVICE_NAME_DEFAULT_SUFFIX;
     doc["lock"] = g_lockMode;
 
-    if (fileDoc["layouts"].is<JsonArray>()) {
-        doc["layouts"] = fileDoc["layouts"];
-    } else {
+    if (!doc["layouts"].is<JsonArray>()) {
         doc["layouts"].to<JsonArray>();
     }
-
-    if (fileDoc["clients"].is<JsonArray>()) {
-        doc["clients"] = fileDoc["clients"];
-    } else {
+    if (!doc["clients"].is<JsonArray>()) {
         doc["clients"].to<JsonArray>();
     }
 
@@ -411,60 +458,110 @@ String buildConfigJson() {
     doc["keyboardMac"] = kbMac;
     doc["keyboardName"] = kbName;
 
-    // Update connected status for clients based on live kvmClients[] and USB-C bound state
+    // Snapshot kvmClients[] safely across Core 0 / Core 1 before mutating JsonDocument
+    struct ClientSnap {
+        String mac;
+        String name;
+        bool active;
+    };
+    ClientSnap snaps[MAX_SUPPORTED_KVM_CLIENTS];
+    int snapCount = 0;
+    bool clientsLocked = lockKvmClients(300);
+    for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+        if (kvmClients[i].mac.length() > 0) {
+            snaps[snapCount].mac = kvmClients[i].mac;
+            snaps[snapCount].name = kvmClients[i].name;
+            snaps[snapCount].active = kvmClients[i].active;
+            snapCount++;
+        }
+    }
+    if (clientsLocked) unlockKvmClients();
+
+    // Update active status for clients based on live kvmClients[] and USB-C bound state
     String usbBoundMac = usb_manager_is_pc_connected() ? usb_device_get_bound_mac() : "";
     JsonArray clientsArr = doc["clients"].as<JsonArray>();
     for (JsonObject c : clientsArr) {
         String cMac = c["mac"] | "";
-        c["connected"] = (usbBoundMac.length() > 0 && cMac.equals(usbBoundMac)) ? 1 : 0;
+        c["active"] = (usbBoundMac.length() > 0 && cMac.equals(usbBoundMac)) ? 1 : 0;
     }
-    for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
-        bool isClientActive = kvmClients[i].active ||
-                              (usbBoundMac.length() > 0 && kvmClients[i].mac.equals(usbBoundMac));
-        if (isClientActive && kvmClients[i].mac.length() > 0) {
-            String activeMac = kvmClients[i].mac;
-            bool exists = false;
-            for (JsonObject c : clientsArr) {
-                String cMac = c["mac"] | "";
-                if (cMac.equals(activeMac)) {
-                    c["connected"] = 1;
-                    exists = true;
-                    break;
+    for (int i = 0; i < snapCount; i++) {
+        const String& clientMac = snaps[i].mac;
+        bool isClientActive = snaps[i].active ||
+                              (usbBoundMac.length() > 0 && clientMac.equals(usbBoundMac));
+        bool exists = false;
+        for (JsonObject c : clientsArr) {
+            String cMac = c["mac"] | "";
+            if (cMac.equals(clientMac)) {
+                if (isClientActive) {
+                    c["active"] = 1;
                 }
+                exists = true;
+                break;
             }
-            if (!exists) {
-                JsonObject clientObj = clientsArr.add<JsonObject>();
-                clientObj["mac"] = activeMac;
-                clientObj["name"] = kvmClients[i].name.length() > 0 ? kvmClients[i].name : "Detected Device";
-                clientObj["connected"] = 1;
-            }
+        }
+        if (!exists) {
+            JsonObject clientObj = clientsArr.add<JsonObject>();
+            clientObj["mac"] = clientMac;
+            clientObj["name"] = snaps[i].name.length() > 0 ? snaps[i].name : "Paired Device";
+            clientObj["active"] = isClientActive ? 1 : 0;
         }
     }
 
-    String unifiedJson;
-    serializeJson(doc, unifiedJson);
-    return unifiedJson;
+    if (doc.overflowed()) {
+        outError = "JSON_OVERFLOW";
+        logPrint("[CONFIG ERROR] GET_CONFIG failed: JsonDocument overflowed in RAM!");
+        return false;
+    }
+
+    size_t expectedLen = measureJson(doc);
+    if (!outJson.reserve(expectedLen + 1)) {
+        outError = "NO_MEMORY";
+        logPrint("[CONFIG ERROR] GET_CONFIG failed: cannot allocate %u bytes for JSON output!", (unsigned)expectedLen);
+        return false;
+    }
+
+    size_t writtenLen = serializeJson(doc, outJson);
+    if (writtenLen != expectedLen || outJson.length() != expectedLen) {
+        outJson = "";
+        outError = "SERIALIZE_MISMATCH";
+        logPrint("[CONFIG ERROR] GET_CONFIG failed: serializeJson length mismatch (%u vs %u)!",
+                 (unsigned)outJson.length(), (unsigned)expectedLen);
+        return false;
+    }
+    return true;
 }
 
 void loadConfiguration() {
     preferences.begin(NVS_NAMESPACE, true);
-    targetMouseMac = preferences.getString(NVS_KEY_MOUSE_MAC, "");
-    targetMouseName = preferences.getString(NVS_KEY_MOUSE_NAME, "");
-    targetKeyboardMac = preferences.getString(NVS_KEY_KB_MAC, "");
-    targetKeyboardName = preferences.getString(NVS_KEY_KB_NAME, "");
+    targetMouseMac = nvsGetStringSilent(NVS_KEY_MOUSE_MAC, "");
+    targetMouseName = nvsGetStringSilent(NVS_KEY_MOUSE_NAME, "");
+    targetKeyboardMac = nvsGetStringSilent(NVS_KEY_KB_MAC, "");
+    targetKeyboardName = nvsGetStringSilent(NVS_KEY_KB_NAME, "");
 
     int activeLayoutId = preferences.getInt(NVS_KEY_ACT_LAYOUT_ID, 1);
     g_textConverterEnabled = preferences.getBool(NVS_KEY_TEXT_CONV, true);
     g_languageSwitch = preferences.getUChar(NVS_KEY_LANG_SWITCH, 0);
-    g_edgeTransition = preferences.getString(NVS_KEY_EDGE_TRANS, "");
+    g_edgeTransition = nvsGetStringSilent(NVS_KEY_EDGE_TRANS, "");
     g_foreignKeepAlive = preferences.getBool(NVS_KEY_FOREIGN_KA, false);
     g_littleFsLogEnabled = preferences.getBool(NVS_KEY_LOG_FS, true);
-    g_deviceNameSuffix = preferences.getString(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX);
+    g_deviceNameSuffix = nvsGetStringSilent(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX);
     if (g_deviceNameSuffix.length() == 0) {
         g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
     }
     g_lockMode = preferences.getUChar(NVS_KEY_LOCK_MODE, 0);
+
+    uint32_t savedPin = preferences.isKey(NVS_KEY_BLE_PIN)
+                            ? preferences.getUInt(NVS_KEY_BLE_PIN, DEFAULT_BLE_PAIRING_PIN)
+                            : DEFAULT_BLE_PAIRING_PIN;
+    g_blePairingPin = (savedPin <= 999999UL) ? savedPin : DEFAULT_BLE_PAIRING_PIN;
+
+    String savedWebPass = nvsGetStringSilent(NVS_KEY_WEB_PASS, DEFAULT_WEB_BLE_AUTH_PASSPHRASE);
+    g_webBlePassphrase = (savedWebPass.length() > 0) ? savedWebPass : String(DEFAULT_WEB_BLE_AUTH_PASSPHRASE);
     preferences.end();
+
+    if (NimBLEDevice::getInitialized()) {
+        NimBLEDevice::setSecurityPasskey(g_blePairingPin);
+    }
 
     JsonDocument fileDoc;
     bool fileExisted = false;
@@ -511,6 +608,7 @@ void loadConfiguration() {
     JsonArray clientsArr = fileDoc["clients"].as<JsonArray>();
     int clientCount = 0;
     KVMClient kvmClientsOld[MAX_SUPPORTED_KVM_CLIENTS];
+    bool clientsLocked = lockKvmClients(300);
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         kvmClientsOld[i] = kvmClients[i];
     }
@@ -562,9 +660,12 @@ void loadConfiguration() {
         kvmClients[i].ledState = 0;
         kvmClients[i].lastParamUpdateMs = 0;
     }
+    if (clientsLocked) unlockKvmClients();
 
     for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
-        logPrint("    -> %s PC", kvmClients[k].mac.c_str());
+        if (kvmClients[k].mac.length() > 0) {
+            logPrint("    -> %s PC", kvmClients[k].mac.c_str());
+        }
     }
     logPrint("Loaded %d monitors, %d KVM PC clients from %s (%s, %u bytes). Mouse: %s (%s) | Keyboard: %s (%s)",
              monitorCount, clientCount, CONFIG_FS_PATH,
@@ -593,6 +694,44 @@ bool saveConfiguration(const String& jsonString, String& outError) {
         outError = "BAD_JSON";
         logPrint("[CONFIG ERROR] saveConfiguration failed: Invalid JSON (%s)!", err ? err.c_str() : "not an object");
         return false;
+    }
+
+    bool hasNewBlePin = false;
+    uint32_t parsedBlePin = DEFAULT_BLE_PAIRING_PIN;
+    if (!doc["blePin"].isNull()) {
+        String pinStr = doc["blePin"].as<String>();
+        pinStr.trim();
+        if (pinStr.length() > 0) {
+            if (pinStr.length() != 6) {
+                outError = "INVALID_BLE_PIN";
+                logPrint("[CONFIG ERROR] saveConfiguration rejected blePin: must be 6 digits!");
+                return false;
+            }
+            for (size_t i = 0; i < 6; i++) {
+                if (pinStr[i] < '0' || pinStr[i] > '9') {
+                    outError = "INVALID_BLE_PIN";
+                    logPrint("[CONFIG ERROR] saveConfiguration rejected blePin: non-digit character!");
+                    return false;
+                }
+            }
+            parsedBlePin = (uint32_t)strtoul(pinStr.c_str(), nullptr, 10);
+            hasNewBlePin = true;
+        }
+    }
+
+    bool hasNewWebPass = false;
+    String parsedWebPass = "";
+    if (!doc["webPass"].isNull()) {
+        parsedWebPass = doc["webPass"].as<String>();
+        if (parsedWebPass.length() > 0) {
+            if (parsedWebPass.length() < 4 || parsedWebPass.length() > 64 ||
+                parsedWebPass.indexOf('\n') != -1 || parsedWebPass.indexOf('\r') != -1) {
+                outError = "INVALID_WEB_PASS";
+                logPrint("[CONFIG ERROR] saveConfiguration rejected webPass: invalid length/format!");
+                return false;
+            }
+            hasNewWebPass = true;
+        }
     }
 
     if (!lockConfigMutex(4000)) {
@@ -761,6 +900,31 @@ bool saveConfiguration(const String& jsonString, String& outError) {
             }
         }
     }
+    if (nvsOk && hasNewBlePin) {
+        g_blePairingPin = parsedBlePin;
+        if (!preferences.isKey(NVS_KEY_BLE_PIN) || preferences.getUInt(NVS_KEY_BLE_PIN, DEFAULT_BLE_PAIRING_PIN) != g_blePairingPin) {
+            if (preferences.putUInt(NVS_KEY_BLE_PIN, g_blePairingPin) == 0) {
+                nvsOk = false;
+                failedKey = NVS_KEY_BLE_PIN;
+            }
+        }
+        if (nvsOk && NimBLEDevice::getInitialized()) {
+            NimBLEDevice::setSecurityPasskey(g_blePairingPin);
+            logPrint("[SECURITY] Updated BLE Pairing PIN in NVS & active NimBLE stack.");
+        }
+    }
+    if (nvsOk && hasNewWebPass) {
+        g_webBlePassphrase = parsedWebPass;
+        if (!preferences.isKey(NVS_KEY_WEB_PASS) || preferences.getString(NVS_KEY_WEB_PASS, "") != g_webBlePassphrase) {
+            if (preferences.putString(NVS_KEY_WEB_PASS, g_webBlePassphrase) != g_webBlePassphrase.length()) {
+                nvsOk = false;
+                failedKey = NVS_KEY_WEB_PASS;
+            }
+        }
+        if (nvsOk) {
+            logPrint("[SECURITY] Updated Web Bluetooth access password in NVS.");
+        }
+    }
     preferences.end();
     log_manager_unlock_flash();
     unlockConfigMutex();
@@ -809,4 +973,66 @@ void executePendingSave() {
     }
     updateKvmPowerAndRateProfiles("", true);
     checkAndResumeAdvertising();
+}
+
+void performFactoryReset() {
+    logPrint("[FACTORY RESET] ⚠️ Initiating full Factory Reset (NVS + /config.json + BLE bonds + logs)...");
+    led_indicator_set_boot_override(BOOT_LED_OFF);
+    led_indicator_loop();
+
+    // Prevent checkAndResumeAdvertising() and HostReconnectTask from restarting advertising/reconnects during wipe
+    monitorCount = 0;
+    targetMouseMac = "";
+    targetKeyboardMac = "";
+    doConnectMouse = false;
+    doConnectKeyboard = false;
+
+    if (isWebServiceModeActive()) {
+        deactivateWebServiceMode();
+    }
+    NimBLEDevice::stopAdvertising();
+
+    // 1. Disconnect all active BLE PC clients and peripherals
+    NimBLEServer* srv = NimBLEDevice::getServer();
+    if (srv) {
+        bool locked = lockKvmClients(300);
+        for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
+            if (kvmClients[i].active && kvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE) {
+                srv->disconnect(kvmClients[i].conn_id);
+                kvmClients[i].active = false;
+                kvmClients[i].conn_id = BLE_HS_CONN_HANDLE_NONE;
+            }
+        }
+        if (locked) unlockKvmClients();
+    }
+    disconnectMouse();
+    disconnectKeyboard();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // 2. Delete all NimBLE BLE bonds
+    int bondCount = NimBLEDevice::getNumBonds();
+    NimBLEDevice::deleteAllBonds();
+    logPrint("[FACTORY RESET] Deleted %d BLE bond(s).", bondCount);
+
+    // 3. Clear NVS kvm_config namespace (resets blePin -> 123456 and webPass -> "esp32s3" defaults)
+    g_blePairingPin = DEFAULT_BLE_PAIRING_PIN;
+    g_webBlePassphrase = DEFAULT_WEB_BLE_AUTH_PASSPHRASE;
+    bool cfgLocked = lockConfigMutex(3000);
+    bool fsLocked = log_manager_lock_flash(2500);
+    if (preferences.begin(NVS_NAMESPACE, false)) {
+        preferences.clear();
+        preferences.end();
+        logPrint("[FACTORY RESET] Cleared NVS namespace '%s'.", NVS_NAMESPACE);
+    }
+    if (fsLocked) log_manager_unlock_flash();
+
+    // 4. Unmount & format entire LittleFS partition (/config.json + all logs) and clear kvm_logs NVS index
+    bool fmtOk = log_manager_factory_reset_storage();
+    if (cfgLocked) unlockConfigMutex();
+
+    logPrint("[FACTORY RESET] LittleFS format %s & log counter reset. Rebooting ESP32 in 500ms...",
+             fmtOk ? "OK" : "FAILED");
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
 }

@@ -5,7 +5,7 @@
 void initBleServer();
 void checkAndLogPhyStatus(uint16_t connHandle, const char* deviceLabel);
 void activateWebServiceMode();
-void deactivateWebServiceMode();
+void deactivateWebServiceMode(bool notifyClient = true);
 bool isWebServiceModeActive();
 bool isActiveWebClientConn(uint16_t connHandle);
 uint16_t getWebClientConnHandle();

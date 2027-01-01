@@ -117,15 +117,41 @@ String calculateSha256(const String& input) {
 }
 
 void sendConfigResponse(const String& response) {
-    String fullResp = response;
-    if (!fullResp.endsWith("\n")) fullResp += "\n";
-    Serial.print(fullResp);
+    bool hasNewline = response.endsWith("\n");
+    const String* toSend = &response;
+    String withNl;
+    if (!hasNewline) {
+        if (withNl.reserve(response.length() + 1)) {
+            withNl = response;
+            withNl += '\n';
+            toSend = &withNl;
+        }
+    }
+
+    // Write atomically under s_logMutex so logPrint() on Core 0/1 never splices inside CONFIG JSON over USB Serial
+    if (toSend == &withNl || hasNewline) {
+        serialWriteLocked((const uint8_t*)toSend->c_str(), toSend->length());
+    } else {
+        serialWriteLocked((const uint8_t*)response.c_str(), response.length());
+        const uint8_t nl = '\n';
+        serialWriteLocked(&nl, 1);
+    }
+
     if (isWebServiceModeActive() && getWebClientConnHandle() != BLE_HS_CONN_HANDLE_NONE) {
-        size_t len = fullResp.length();
-        if (!response.equals("PONG")) {
+        size_t len = toSend->length();
+        if (!response.equals("PONG") && !response.equals("PONG\n")) {
             logPrint("[BLE TX] Sending %d bytes to Web conn %d...", (int)len, getWebClientConnHandle());
         }
-        sendWebBlePayload((const uint8_t*)fullResp.c_str(), len, 20);
+        bool ok = sendWebBlePayload((const uint8_t*)toSend->c_str(), len, 20);
+        if (ok && toSend != &withNl && !hasNewline) {
+            const uint8_t nl = '\n';
+            ok = sendWebBlePayload(&nl, 1, 0);
+        }
+        if (!ok) {
+            logPrint("[BLE TX ERROR] Failed sending full %d-byte response to Web client; terminating frame.", (int)len);
+            const uint8_t abortNl = '\n';
+            sendWebBlePayload(&abortNl, 1, 0);
+        }
     }
 }
 
@@ -138,15 +164,10 @@ void processCommand(String input, bool isBleSource) {
     if (input.equalsIgnoreCase("CLOSE_WEB")) {
         log_manager_set_ble_live(false);
         logPrint("[BLE Server] 🟣 Web client sent CLOSE_WEB. Shutting down Web Service.");
+        sendConfigResponse("OK_DISCONNECTED");
         isWebBleAuthenticated = false;
         currentAuthNonce = "";
-        deactivateWebServiceMode();
-        sendConfigResponse("OK_DISCONNECTED");
-        return;
-    }
-
-    if (input.equals("PING")) {
-        sendConfigResponse("PONG");
+        deactivateWebServiceMode(false);
         return;
     }
 
@@ -160,6 +181,14 @@ void processCommand(String input, bool isBleSource) {
             }
             return;
         }
+    }
+
+    if (input.equals("PING")) {
+        sendConfigResponse("PONG");
+        return;
+    }
+
+    if (isBleSource) {
 
         if (input.equals("GET_CHALLENGE")) {
             resetBleCommandReceiver(false);
@@ -179,14 +208,14 @@ void processCommand(String input, bool isBleSource) {
             clientHash.toLowerCase();
 
             if (currentAuthNonce.length() > 0) {
-                String expectedHash = calculateSha256(String(WEB_BLE_AUTH_PASSPHRASE) + ":" + currentAuthNonce);
+                String expectedHash = calculateSha256(g_webBlePassphrase + ":" + currentAuthNonce);
                 expectedHash.toLowerCase();
 
-                if (String(WEB_BLE_AUTH_PASSPHRASE).length() == 0 || clientHash.equals(expectedHash)) {
+                if (g_webBlePassphrase.length() == 0 || clientHash.equals(expectedHash)) {
                     isWebBleAuthenticated = true;
                     currentAuthNonce = ""; // Invalidate nonce immediately to prevent replay attacks
                     logPrint("[BLE AUTH] Challenge-Response SHA-256 verified successfully!");
-                    sendConfigResponse("OK_AUTH " WEB_BLE_AUTH_PASSPHRASE);
+                    sendConfigResponse("OK_AUTH");
                     return;
                 } else {
                     isWebBleAuthenticated = false;
@@ -241,8 +270,24 @@ void processCommand(String input, bool isBleSource) {
             sendConfigResponse("ERROR_SAVE BAD_JSON");
         }
     } else if (input == "GET_CONFIG") {
-        String unifiedJson = buildConfigJson();
-        sendConfigResponse("CONFIG " + String(unifiedJson.length()) + " " + unifiedJson);
+        String unifiedJson;
+        String cfgErr;
+        if (!buildConfigJson(unifiedJson, cfgErr)) {
+            sendConfigResponse("ERROR_CONFIG " + (cfgErr.length() > 0 ? cfgErr : String("READ_FAILED")));
+        } else {
+            char hdr[32];
+            int hdrLen = snprintf(hdr, sizeof(hdr), "CONFIG %u ", (unsigned)unifiedJson.length());
+            String framedResp;
+            if (hdrLen > 0 && framedResp.reserve((size_t)hdrLen + unifiedJson.length() + 1)) {
+                framedResp.concat(hdr, (unsigned int)hdrLen);
+                framedResp += unifiedJson;
+                framedResp += '\n';
+                unifiedJson = ""; // Free raw JSON buffer immediately before TX
+                sendConfigResponse(framedResp);
+            } else {
+                sendConfigResponse("ERROR_CONFIG NO_MEMORY");
+            }
+        }
     } else if (input == "SCAN_DEVICES") {
         triggerDeviceDiscoveryScan();
     } else if (input.startsWith("BIND_MOUSE ")) {
@@ -280,6 +325,7 @@ void processCommand(String input, bool isBleSource) {
             name = param.substring(spaceIdx + 1);
             name.trim();
         }
+        resetWebKbPairingAttempts();
         saveKeyboardToNvsLayout(mac, name);
         sendConfigResponse("OK_BIND_KEYBOARD " + targetKeyboardMac);
 
@@ -288,6 +334,7 @@ void processCommand(String input, bool isBleSource) {
             doConnectKeyboard = true;
         }
     } else if (input == "UNBIND_KEYBOARD") {
+        resetWebKbPairingAttempts();
         saveKeyboardToNvsLayout("", "");
         disconnectKeyboard();
         sendConfigResponse("OK_UNBIND_KEYBOARD");
@@ -296,10 +343,10 @@ void processCommand(String input, bool isBleSource) {
     } else if (input.startsWith("DUMP")) {
         preferences.begin(NVS_NAMESPACE, true);
         int actId = preferences.getInt(NVS_KEY_ACT_LAYOUT_ID, 1);
-        String mMac = preferences.getString(NVS_KEY_MOUSE_MAC, "");
-        String mName = preferences.getString(NVS_KEY_MOUSE_NAME, "");
-        String kMac = preferences.getString(NVS_KEY_KB_MAC, "");
-        String kName = preferences.getString(NVS_KEY_KB_NAME, "");
+        String mMac = preferences.isKey(NVS_KEY_MOUSE_MAC) ? preferences.getString(NVS_KEY_MOUSE_MAC, "") : String("");
+        String mName = preferences.isKey(NVS_KEY_MOUSE_NAME) ? preferences.getString(NVS_KEY_MOUSE_NAME, "") : String("");
+        String kMac = preferences.isKey(NVS_KEY_KB_MAC) ? preferences.getString(NVS_KEY_KB_MAC, "") : String("");
+        String kName = preferences.isKey(NVS_KEY_KB_NAME) ? preferences.getString(NVS_KEY_KB_NAME, "") : String("");
         preferences.end();
 
         nvs_stats_t nvsStats = {};
@@ -325,6 +372,9 @@ void processCommand(String input, bool isBleSource) {
                  g_edgeTransition.c_str());
         logPrint("  %s: '%s' (%s)", NVS_KEY_MOUSE_MAC, mMac.c_str(), mName.c_str());
         logPrint("  %s: '%s' (%s)", NVS_KEY_KB_MAC, kMac.c_str(), kName.c_str());
+        logPrint("  security: blePin=%s | webPass=%s",
+                 (g_blePairingPin == DEFAULT_BLE_PAIRING_PIN) ? "DEFAULT" : "CUSTOM",
+                 g_webBlePassphrase.equals(DEFAULT_WEB_BLE_AUTH_PASSPHRASE) ? "DEFAULT" : "CUSTOM");
         logPrint("LittleFS '/config.json': Status=%s | Size=%u bytes", cfgStatus.c_str(), (unsigned)cfgFileSize);
         logPrint("  layouts (len %d): %s", layJson.length(), layJson.c_str());
         logPrint("  clients (len %d): %s", cliJson.length(), cliJson.c_str());
@@ -564,7 +614,11 @@ void processCommand(String input, bool isBleSource) {
 
         logPrint("[BLE] ✅ CLEAR_BONDS complete! Deleted %d bond(s). Restarting ESP32 in 500ms...", count);
         log_manager_flush_sync();
-        Serial.printf("OK_CLEAR_BONDS %d\n", count);
+        char bondMsg[48];
+        int bondMsgLen = snprintf(bondMsg, sizeof(bondMsg), "OK_CLEAR_BONDS %d\n", count);
+        if (bondMsgLen > 0) {
+            serialWriteLocked((const uint8_t*)bondMsg, (size_t)bondMsgLen);
+        }
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_restart();
     }

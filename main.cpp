@@ -33,6 +33,8 @@ const char* NVS_KEY_FOREIGN_KA    = "usbKA";
 const char* NVS_KEY_LOG_FS        = "log";
 const char* NVS_KEY_DEV_NAME      = "name";
 const char* NVS_KEY_LOCK_MODE     = "lock";
+const char* NVS_KEY_BLE_PIN       = "blePin";
+const char* NVS_KEY_WEB_PASS      = "webPass";
 
 bool g_textConverterEnabled = true;
 uint8_t g_languageSwitch = 0; // 0 = Ctrl+Shift, 1 = Alt+Shift
@@ -41,6 +43,8 @@ bool g_foreignKeepAlive = false;
 bool g_littleFsLogEnabled = true;
 String g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
 uint8_t g_lockMode = 0; // 0 = 1-tap locks all PCs (default), 1 = 1-tap active PC / double-tap all PCs
+uint32_t g_blePairingPin = DEFAULT_BLE_PAIRING_PIN;
+String g_webBlePassphrase = DEFAULT_WEB_BLE_AUTH_PASSPHRASE;
 
 String getFullBleDeviceName() {
     return String(BLE_DEVICE_NAME_PREFIX) + (g_deviceNameSuffix.length() > 0 ? g_deviceNameSuffix : BLE_DEVICE_NAME_DEFAULT_SUFFIX);
@@ -240,6 +244,99 @@ static void kvmEngineTask(void* pvParameters) {
 }
 
 static SemaphoreHandle_t s_logMutex = nullptr;
+static SemaphoreHandle_t s_kvmClientsMutex = nullptr;
+static const int MAX_KB_PIN_ATTEMPTS = 3;
+static volatile uint32_t s_pendingKbPasskey = 0;
+static volatile bool s_sendKbPinPending = false;
+static volatile bool s_kbPasskeyPromptActive = false;
+static volatile int s_kbPinFailCount = 0;
+static volatile int8_t s_pendingKbPairEvent = 0; // 1 = OK, 2 = RETRY, 3 = ABORT
+
+void resetWebKbPairingAttempts() {
+    s_kbPinFailCount = 0;
+    s_kbPasskeyPromptActive = false;
+    s_sendKbPinPending = false;
+    s_pendingKbPairEvent = 0;
+}
+
+void notifyWebKbPasskeyPrompt(uint32_t passkey) {
+    s_pendingKbPasskey = passkey;
+    s_kbPasskeyPromptActive = true;
+    s_pendingKbPairEvent = 0;
+    s_sendKbPinPending = true;
+}
+
+void notifyWebKbPairSuccess() {
+    bool wasPrompted = s_kbPasskeyPromptActive || (s_kbPinFailCount > 0);
+    s_kbPasskeyPromptActive = false;
+    s_kbPinFailCount = 0;
+    if (wasPrompted) {
+        s_pendingKbPairEvent = 1;
+    }
+}
+
+bool handleWebKbPairFailure(bool& outShouldAbort) {
+    outShouldAbort = false;
+    if (!s_kbPasskeyPromptActive) {
+        return false;
+    }
+    s_kbPasskeyPromptActive = false;
+    s_kbPinFailCount++;
+    if (s_kbPinFailCount >= MAX_KB_PIN_ATTEMPTS) {
+        outShouldAbort = true;
+        s_pendingKbPairEvent = 3;
+    } else {
+        s_pendingKbPairEvent = 2;
+    }
+    return true;
+}
+
+static void processPendingKbPairNotifications() {
+    if (s_sendKbPinPending) {
+        s_sendKbPinPending = false;
+        uint32_t pin = s_pendingKbPasskey;
+        int attemptNum = s_kbPinFailCount + 1;
+        if (attemptNum > MAX_KB_PIN_ATTEMPTS) attemptNum = MAX_KB_PIN_ATTEMPTS;
+        String kbName = targetKeyboardName.length() > 0 ? targetKeyboardName : String("BLE Keyboard");
+        char msg[112];
+        snprintf(msg, sizeof(msg), "KB_PAIR_PIN %06lu %d/%d %s",
+                 (unsigned long)pin, attemptNum, MAX_KB_PIN_ATTEMPTS, kbName.c_str());
+        sendConfigResponse(String(msg));
+    }
+    if (s_pendingKbPairEvent != 0) {
+        int8_t ev = s_pendingKbPairEvent;
+        s_pendingKbPairEvent = 0;
+        if (ev == 1) {
+            sendConfigResponse("KB_PAIR_OK");
+        } else if (ev == 2) {
+            char retryMsg[48];
+            snprintf(retryMsg, sizeof(retryMsg), "KB_PAIR_RETRY %d/%d", (int)s_kbPinFailCount, MAX_KB_PIN_ATTEMPTS);
+            sendConfigResponse(String(retryMsg));
+        } else if (ev == 3) {
+            s_kbPinFailCount = 0;
+            sendConfigResponse("OK_UNBIND_KEYBOARD");
+            sendConfigResponse("KB_PAIR_ABORT");
+        }
+    }
+}
+
+void serialWriteLocked(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return;
+    bool locked = (s_logMutex && !xPortInIsrContext() && xSemaphoreTake(s_logMutex, pdMS_TO_TICKS(1000)) == pdTRUE);
+    Serial.write(data, len);
+    if (locked) xSemaphoreGive(s_logMutex);
+}
+
+bool lockKvmClients(uint32_t timeoutMs) {
+    if (!s_kvmClientsMutex || xPortInIsrContext()) return false;
+    return (xSemaphoreTake(s_kvmClientsMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+}
+
+void unlockKvmClients() {
+    if (s_kvmClientsMutex && !xPortInIsrContext()) {
+        xSemaphoreGive(s_kvmClientsMutex);
+    }
+}
 
 void logPrint(const char* format, ...) {
     char buffer[410];
@@ -315,6 +412,7 @@ void setup() {
     delay(2000);
 
     s_logMutex = xSemaphoreCreateMutex();
+    s_kvmClientsMutex = xSemaphoreCreateMutex();
     log_manager_init();
     
     logPrint("--- ESP32 KVM Switcher Started (Firmware v%d) ---", FIRMWARE_VERSION);
@@ -329,7 +427,9 @@ void setup() {
 
     // Preload custom device name before USB & BLE initialization
     preferences.begin(NVS_NAMESPACE, true);
-    g_deviceNameSuffix = preferences.getString(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX);
+    g_deviceNameSuffix = preferences.isKey(NVS_KEY_DEV_NAME)
+                             ? preferences.getString(NVS_KEY_DEV_NAME, BLE_DEVICE_NAME_DEFAULT_SUFFIX)
+                             : String(BLE_DEVICE_NAME_DEFAULT_SUFFIX);
     if (g_deviceNameSuffix.length() == 0) g_deviceNameSuffix = BLE_DEVICE_NAME_DEFAULT_SUFFIX;
     preferences.end();
 
@@ -340,6 +440,34 @@ void setup() {
 
     // If target devices are bound, start persistent background reconnect task
     startHostReconnectTask();
+}
+
+static void maskJsonStringField(String& s, const char* keyName) {
+    String needle = String("\"") + keyName + "\":\"";
+    int start = 0;
+    while ((start = s.indexOf(needle, start)) != -1) {
+        int valStart = start + needle.length();
+        int valEnd = valStart;
+        while (valEnd < (int)s.length()) {
+            if (s[valEnd] == '\\' && valEnd + 1 < (int)s.length()) {
+                valEnd += 2;
+                continue;
+            }
+            if (s[valEnd] == '"') break;
+            valEnd++;
+        }
+        s = s.substring(0, valStart) + "******" + s.substring(valEnd);
+        start = valStart + 6;
+    }
+}
+
+static String redactSensitiveCmdForLog(const String& cmd) {
+    if (!cmd.startsWith("SAVE_CONFIG ")) return cmd;
+    if (cmd.indexOf("\"blePin\"") == -1 && cmd.indexOf("\"webPass\"") == -1) return cmd;
+    String safe = cmd;
+    maskJsonStringField(safe, "blePin");
+    maskJsonStringField(safe, "webPass");
+    return safe;
 }
 
 void loop() {
@@ -360,13 +488,15 @@ void loop() {
     checkKeepAlive();
 
     executePendingSave();
+    processPendingKbPairNotifications();
 
     String cmd;
     if (dequeueBleCommand(cmd)) {
         if (!cmd.equals("PING")) {
-            logPrint("[BLE RX CMD]: %s", cmd.c_str());
+            String safeLog = redactSensitiveCmdForLog(cmd);
+            logPrint("[BLE RX CMD]: %s", safeLog.c_str());
         }
-        processCommand(cmd, true); // isBleSource = true (requires WEB_BLE_AUTH_PASSPHRASE)
+        processCommand(cmd, true); // isBleSource = true (requires g_webBlePassphrase)
     }
 
     if (doConnectMouse) {
@@ -389,7 +519,8 @@ void loop() {
         String input = Serial.readStringUntil('\n');
         input.trim();
         if (input.length() > 0) {
-            logPrint("[UART RX CMD]: %s", input.c_str());
+            String safeLog = redactSensitiveCmdForLog(input);
+            logPrint("[UART RX CMD]: %s", safeLog.c_str());
             processCommand(input, false);
         }
     }

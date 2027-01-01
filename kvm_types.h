@@ -9,7 +9,7 @@
 #define BLE_DEVICE_NAME_PREFIX "esp "
 #define BLE_DEVICE_NAME_DEFAULT_SUFFIX "test"
 #define BLE_DEVICE_NAME_MAX_SUFFIX_LEN 14
-#define FIRMWARE_VERSION 109
+#define FIRMWARE_VERSION 110
 #define KEEPALIVE_INTERVAL_SEC 60
 #define KEEPALIVE_INTERVAL_MS (KEEPALIVE_INTERVAL_SEC * 1000)
 #define KEYBOARD_LOG false
@@ -60,6 +60,8 @@ extern const char* NVS_KEY_FOREIGN_KA;
 extern const char* NVS_KEY_LOG_FS;
 extern const char* NVS_KEY_DEV_NAME;
 extern const char* NVS_KEY_LOCK_MODE;
+extern const char* NVS_KEY_BLE_PIN;
+extern const char* NVS_KEY_WEB_PASS;
 
 // Settings
 extern bool g_textConverterEnabled;
@@ -69,6 +71,8 @@ extern bool g_foreignKeepAlive;
 extern bool g_littleFsLogEnabled;
 extern String g_deviceNameSuffix;
 extern uint8_t g_lockMode;
+extern uint32_t g_blePairingPin;
+extern String g_webBlePassphrase;
 
 String getFullBleDeviceName();
 
@@ -97,12 +101,12 @@ struct MonitorConfig {
 extern MonitorConfig monitors[MAX_MONITORS];
 extern int monitorCount;
 
-// --- Security & Authentication Constants ---
-#define BLE_PAIRING_PIN             123456           // Static 6-digit PIN code for PC Bluetooth pairing
-#define WEB_BLE_AUTH_PASSPHRASE     "esp32s3"        // Passphrase required for Web Bluetooth browser access
+// --- Security & Authentication Defaults ---
+#define DEFAULT_BLE_PAIRING_PIN         123456UL         // Factory default 6-digit PIN for BLE HID pairing
+#define DEFAULT_WEB_BLE_AUTH_PASSPHRASE "esp32s3"        // Factory default passphrase for Web Bluetooth browser access
 
 #define CONN_HANDLE_USB_DEVICE      0xFFFE           // Virtual connection handle for wired USB-C PC/Mac
-#define MAX_SUPPORTED_KVM_CLIENTS 10 // Saved KVM client slots in NVS (active BLE links still capped by maxAllowedPcConnections)
+#define MAX_SUPPORTED_KVM_CLIENTS 14 // Saved KVM client slots (14 PCs/phones + 1 Mouse + 1 Keyboard = 16 BLE Bonds)
 struct KVMClient {
     uint16_t conn_id = BLE_HS_CONN_HANDLE_NONE;
     String mac = "";
@@ -216,7 +220,14 @@ void triggerDeviceDiscoveryScan();
 void sendConfigResponse(const String& response);
 void processCommand(String input, bool isBleSource = false);
 String calculateSha256(const String& input);
+void notifyWebKbPasskeyPrompt(uint32_t passkey);
+bool handleWebKbPairFailure(bool& outShouldAbort);
+void notifyWebKbPairSuccess();
+void resetWebKbPairingAttempts();
 
-// Logging
+// Logging & Thread-safe Serial / KVM Client Helpers
 void logPrint(const char* format, ...);
+void serialWriteLocked(const uint8_t* data, size_t len);
+bool lockKvmClients(uint32_t timeoutMs = 200);
+void unlockKvmClients();
 

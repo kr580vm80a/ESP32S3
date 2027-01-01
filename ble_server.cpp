@@ -15,15 +15,25 @@
 #include "nimble/nimble/host/services/gap/include/services/gap/ble_svc_gap.h"
 
 bool isAnyPcHandshaking() {
+    uint32_t now = millis();
     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
         if (kvmClients[i].active && kvmClients[i].isHandshaking) {
             uint32_t startMs = kvmClients[i].handshakeStartMs;
-            uint32_t now = millis();
-            // Failsafe Watchdog: if handshake has taken > 2500ms, unlock it to prevent deadlock
-            if (startMs > 0 && (int32_t)(now - startMs) > 2500) {
+            // Failsafe Watchdog: if handshake has taken > 3500ms, unlock it to prevent deadlock
+            if (startMs > 0 && (int32_t)(now - startMs) > 3500) {
                 kvmClients[i].isHandshaking = false;
                 logPrint("[BLE Watchdog] Handshake timeout for %s -> Failsafe unlocked", kvmClients[i].mac.c_str());
             } else {
+                return true;
+            }
+        }
+    }
+    // Also pause active Central scanning during initial GATT discovery for Non-KVM / Web Bluetooth clients
+    for (int i = 0; i < MAX_NON_KVM_CLIENTS; i++) {
+        if (nonKvmClients[i].conn_id != BLE_HS_CONN_HANDLE_NONE && !nonKvmClients[i].isWebConfig) {
+            uint32_t startMs = nonKvmClients[i].connectedTimeMs;
+            int32_t ageMs = (int32_t)(now - startMs);
+            if (startMs > 0 && ageMs >= 0 && ageMs <= 3500) {
                 return true;
             }
         }
@@ -154,12 +164,16 @@ int getConnectedLayoutBlePcCountByOs(int targetOs) {
 
 String getKvmClientNameByMac(const String& mac) {
     if (mac.length() == 0) return "";
+    String found = "";
+    bool locked = lockKvmClients(100);
     for (int k = 0; k < MAX_SUPPORTED_KVM_CLIENTS; k++) {
         if (kvmClients[k].mac.equals(mac)) {
-            return kvmClients[k].name;
+            found = kvmClients[k].name;
+            break;
         }
     }
-    return "";
+    if (locked) unlockKvmClients();
+    return found;
 }
 
 const char* getOsDisplayName(int os) {
@@ -527,8 +541,13 @@ void activateWebServiceMode() {
     startWebAdvertising();
 }
 
-void deactivateWebServiceMode() {
+void deactivateWebServiceMode(bool notifyClient) {
     if (!g_webServiceActive) return;
+    uint16_t prevWebConn = (notifyClient && g_webClientConnected) ? g_webClientConnHandle : BLE_HS_CONN_HANDLE_NONE;
+    if (prevWebConn != BLE_HS_CONN_HANDLE_NONE) {
+        const char* offMsg = "WEB_SERVICE_OFF\n";
+        sendWebBlePayload((const uint8_t*)offMsg, strlen(offMsg), 0, prevWebConn);
+    }
     log_manager_set_ble_live(false);
     resetBleCommandReceiver(true);
     g_webServiceActive = false;
@@ -538,6 +557,9 @@ void deactivateWebServiceMode() {
     lastConfigActivityTime = 0;
     isWebBleAuthenticated = false;
     currentAuthNonce = "";
+    for (int i = 0; i < MAX_NON_KVM_CLIENTS; i++) {
+        nonKvmClients[i].isWebConfig = false;
+    }
     led_indicator_set_web_service_active(false);
     logPrint("[BLE Server] ⚪ Web Service Mode DEACTIVATED. Resuming HID mode.");
     updateKvmPowerAndRateProfiles("", true);
@@ -900,9 +922,17 @@ void checkAndLogPhyStatus(uint16_t connHandle, const char* deviceLabel) {
  * When mouse is disconnected, PCs are shifted to Standby (Windows Latency 4, macOS Latency 22)
  * to conserve host battery and keep radio airtime 100% free for peripheral pairing/reconnection.
  */
+static SemaphoreHandle_t s_rateProfileMutex = nullptr;
+
 void updateKvmPowerAndRateProfiles(String activeMac, bool force) {
     NimBLEServer* pServer = NimBLEDevice::getServer();
     if (!pServer) return;
+
+    if (!s_rateProfileMutex) {
+        s_rateProfileMutex = xSemaphoreCreateMutex();
+    }
+    bool rateLocked = (s_rateProfileMutex && !xPortInIsrContext() &&
+                       xSemaphoreTake(s_rateProfileMutex, pdMS_TO_TICKS(1500)) == pdTRUE);
 
     bool isMouseActive = mouseConnected || logi_bolt_is_mouse_connected();
     bool isPeripheralConnecting = isHostConnectingPeripheral();
@@ -1013,10 +1043,16 @@ void updateKvmPowerAndRateProfiles(String activeMac, bool force) {
             vTaskDelay(pdMS_TO_TICKS(100)); // Stagger connection updates to avoid L2CAP signaling collisions
         }
     }
+    if (rateLocked) {
+        xSemaphoreGive(s_rateProfileMutex);
+    }
     updateSmartAccumulatorProfile();
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
+    uint32_t onPassKeyRequest() override {
+        return g_blePairingPin;
+    }
     void onConnUpdate(NimBLEServer* pServer, ble_gap_conn_desc* desc) override {
         for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
             if (kvmClients[i].conn_id == desc->conn_handle) {
@@ -1109,7 +1145,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                                             : (desc->conn_itvl > 9 || desc->conn_latency < 20);
 
         if (shouldBeTurbo && isSubOptimal && !isActiveWebClientConn(handle) && handle < 16 &&
-            !(s_reTurboTaskMask & (1UL << handle)) && (now - lastReassertTime[handle] > 6000)) {
+            !(s_reTurboTaskMask & (1UL << handle)) &&
+            (lastReassertTime[handle] == 0 || (int32_t)(now - lastReassertTime[handle]) > 2500)) {
             lastReassertTime[handle] = now;
             s_reTurboTaskMask |= (1UL << handle);
             logPrint("[BLE Server] Active PC %s in Sub-Optimal Mode (itvl: %d, latency: %d, shouldBeTurbo=1). Scheduling TURBO re-assertion...",
@@ -1135,8 +1172,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                             pServer->updateConnParams(connId, 6, 6, 44, 216);
                             logPrint("[BLE Server] Re-asserted macOS TURBO for conn %d (Target: 7.50 ms, Latency: 44 ⚡)!", connId);
                         } else if (pcOs == OS_WINDOWS && (d.conn_itvl > 9 || d.conn_latency < 20)) {
-                            pServer->updateConnParams(connId, 6, 9, 44, 600);
-                            logPrint("[BLE Server] Re-asserted Windows TURBO for conn %d (Target: 7.50 ms, Latency: 44, ⚡)!", connId);
+                            pServer->updateConnParams(connId, 6, 6, 44, 600);
+                            logPrint("[BLE Server] Re-asserted Windows TURBO for conn %d (Target: 7.50 ms, Latency: 44 ⚡)!", connId);
                         }
                     }
                 }
@@ -1170,6 +1207,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         bool isKnownPc = isLayoutPc || isKnownKvmClient(peerMac) || isKnownKvmClient(effectiveMac) || isBondedPeer;
 
         if (isKnownPc) {
+            bool locked = lockKvmClients(200);
             bool updated = false;
             for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
                 if (kvmClients[i].mac.equals(effectiveMac) || kvmClients[i].mac.equals(peerMac)) {
@@ -1199,7 +1237,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
                     }
                 }
             }
-            if (!isLayoutPc && isBondedPeer) {
+            if (locked) unlockKvmClients();
+            if (monitorCount > 0 && !isLayoutPc && isBondedPeer) {
                 static volatile uint32_t s_initDeepStbyMask = 0;
                 uint16_t connHandle = desc->conn_handle;
                 if (connHandle < 16 && !(s_initDeepStbyMask & (1UL << connHandle))) {
@@ -1361,16 +1400,15 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 
 class SecurityCallbacks : public NimBLESecurityCallbacks {
     uint32_t onPassKeyRequest() override {
-        logPrint("[BLE Security] =========================================");
-        logPrint("[BLE Security] >>> onPassKeyRequest: RETURNING %06lu <<<", (unsigned long)BLE_PAIRING_PIN);
-        logPrint("[BLE Security] =========================================");
-        return BLE_PAIRING_PIN;
+        logPrint("[BLE Security] >>> onPassKeyRequest: Providing 6-digit BLE Pairing PIN <<<");
+        return g_blePairingPin;
     }
     void onPassKeyNotify(uint32_t pass_key) override {
         logPrint("[BLE Security] =========================================");
         logPrint("[BLE Security] >>> TYPE THIS PASSKEY ON KEYBOARD: %06lu <<<", (unsigned long)pass_key);
         logPrint("[BLE Security] >>> AND PRESS ENTER ON MX KEYS S <<<");
         logPrint("[BLE Security] =========================================");
+        notifyWebKbPasskeyPrompt(pass_key);
     }
     bool onConfirmPIN(uint32_t pass_key) override {
         logPrint("[BLE Security] =========================================");
@@ -1417,6 +1455,7 @@ class SecurityCallbacks : public NimBLESecurityCallbacks {
             // so NimBLE ble_sm_persist_keys() has resolved any temporary RPA into the permanent Identity MAC).
             bool alreadyKvm = false;
             bool newlyRegistered = false;
+            bool locked = lockKvmClients(200);
             for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
                 if ((desc->conn_handle != BLE_HS_CONN_HANDLE_NONE && kvmClients[i].conn_id == desc->conn_handle) ||
                     kvmClients[i].mac.equals(effectiveMac) ||
@@ -1442,6 +1481,14 @@ class SecurityCallbacks : public NimBLESecurityCallbacks {
                         break;
                     }
                 }
+            }
+            if (locked) unlockKvmClients();
+            if (!alreadyKvm && !newlyRegistered) {
+                logPrint("[BLE Security] ⚠️ All %d KVM client slots are full! Delete an unused client in Web UI before pairing %s.",
+                         MAX_SUPPORTED_KVM_CLIENTS, effectiveMac.c_str());
+                NimBLEDevice::deleteBond(desc->peer_id_addr);
+                NimBLEDevice::deleteBond(desc->peer_ota_addr);
+                return;
             }
             if (g_webServiceActive && !g_webClientConnected) {
                 g_webServiceStartTime = millis(); // Refresh 60s window after successful pairing
@@ -1507,11 +1554,12 @@ class SecurityCallbacks : public NimBLESecurityCallbacks {
 
                     int idSlot = -1;
                     int connSlot = -1;
+                    bool needSave = isNewPair;
+                    bool locked = lockKvmClients(200);
                     for (int i = 0; i < MAX_SUPPORTED_KVM_CLIENTS; i++) {
                         if (kvmClients[i].mac.equals(peerMac)) idSlot = i;
                         if (kvmClients[i].conn_id == connHandle) connSlot = i;
                     }
-                    bool needSave = isNewPair;
                     if (idSlot >= 0 && connSlot >= 0 && idSlot != connSlot) {
                         kvmClients[idSlot].conn_id = connHandle;
                         kvmClients[idSlot].active = true;
@@ -1521,6 +1569,7 @@ class SecurityCallbacks : public NimBLESecurityCallbacks {
                         kvmClients[connSlot].mac = peerMac;
                         needSave = true;
                     }
+                    if (locked) unlockKvmClients();
                     if (needSave) {
                         logPrint("[BLE Security] 📱 Newly paired device %s persisted to NVS!", peerMac.c_str());
                         saveKvmClientsToPreferences();
@@ -1801,9 +1850,9 @@ void initBleServer() {
 
     NimBLEDevice::init(getFullBleDeviceName().c_str());
     NimBLEDevice::setMTU(512);
-    NimBLEDevice::setSecurityAuth(true, true, true); // (bonding=true, mitm=true -> Enforces 6-digit PIN passkey 123456, sc=true)
+    NimBLEDevice::setSecurityAuth(true, true, true); // (bonding=true, mitm=true -> Enforces 6-digit PIN passkey, sc=true)
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY); // Display Only: Prompts PC/Smartphone for PIN entry
-    NimBLEDevice::setSecurityPasskey(BLE_PAIRING_PIN);
+    NimBLEDevice::setSecurityPasskey(g_blePairingPin);
     NimBLEDevice::setSecurityCallbacks(new SecurityCallbacks());
     NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
     NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
@@ -1851,6 +1900,7 @@ void initBleServer() {
                    );
     configRxChar->setCallbacks(new ConfigRxCallbacks());
     pConfigService->start();
+    pServer->start(); // Register GATT table while radio is idle (before hostScanDaemon starts GAP scanning)
 
     checkAndResumeAdvertising();
 }

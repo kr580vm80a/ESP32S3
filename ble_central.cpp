@@ -10,10 +10,15 @@
 // --- BLE Host (Central) Functions ---
 
 static bool isConnectingToMouse = false;
+static volatile bool s_mouseTaskRunning = false;
+static SemaphoreHandle_t s_mouseConnMutex = nullptr;
 static NimBLEClient* pMouseClient = nullptr;
 static NimBLEAdvertisedDevice* advDevice = nullptr;
 
 static bool isConnectingToKeyboard = false;
+static volatile bool s_kbTaskRunning = false;
+static SemaphoreHandle_t s_kbConnMutex = nullptr;
+static SemaphoreHandle_t s_centralGapMutex = nullptr;
 static NimBLEClient* pKbClient = nullptr;
 static NimBLEAdvertisedDevice* advKbDevice = nullptr;
 
@@ -22,6 +27,60 @@ static NimBLEUUID reportCharUUID("2a4d");
 
 static JsonDocument scannedMiceDoc;
 static TaskHandle_t hostScanTaskHandle = NULL;
+
+struct KnownPeripheralAddrType {
+    char mac[18];
+    uint8_t addrType;
+    bool valid;
+};
+static KnownPeripheralAddrType s_knownAddrTypes[16] = {};
+static uint8_t s_knownAddrWriteIdx = 0;
+
+static void rememberPeripheralAddrType(const String& mac, uint8_t addrType) {
+    if (mac.length() != 17) return;
+    for (int i = 0; i < 16; i++) {
+        if (s_knownAddrTypes[i].valid && mac.equalsIgnoreCase(s_knownAddrTypes[i].mac)) {
+            s_knownAddrTypes[i].addrType = addrType;
+            return;
+        }
+    }
+    strncpy(s_knownAddrTypes[s_knownAddrWriteIdx].mac, mac.c_str(), 17);
+    s_knownAddrTypes[s_knownAddrWriteIdx].mac[17] = '\0';
+    s_knownAddrTypes[s_knownAddrWriteIdx].addrType = addrType;
+    s_knownAddrTypes[s_knownAddrWriteIdx].valid = true;
+    s_knownAddrWriteIdx = (s_knownAddrWriteIdx + 1) % 16;
+}
+
+// Resolves BLE address type (0 = Public, 1 = Random) from:
+// 1) Exact advertisement packet seen during SCAN_DEVICES / background scan
+// 2) Existing NimBLE NVS bond database
+// 3) Bluetooth Core Spec Vol 6 Part B §1.3.2.1 MSB bits (top 2 bits '11' = Static Random >= 0xC0, '01' = RPA)
+static uint8_t resolveBestBleAddrType(const String& mac, bool& outExact) {
+    outExact = false;
+    if (mac.length() < 17) return BLE_ADDR_PUBLIC;
+
+    for (int i = 0; i < 16; i++) {
+        if (s_knownAddrTypes[i].valid && mac.equalsIgnoreCase(s_knownAddrTypes[i].mac)) {
+            outExact = true;
+            return s_knownAddrTypes[i].addrType;
+        }
+    }
+    if (NimBLEDevice::isBonded(NimBLEAddress(mac.c_str(), BLE_ADDR_RANDOM))) {
+        outExact = true;
+        return BLE_ADDR_RANDOM;
+    }
+    if (NimBLEDevice::isBonded(NimBLEAddress(mac.c_str(), BLE_ADDR_PUBLIC))) {
+        outExact = true;
+        return BLE_ADDR_PUBLIC;
+    }
+
+    uint8_t firstByte = (uint8_t)strtol(mac.substring(0, 2).c_str(), NULL, 16);
+    uint8_t topBits = firstByte & 0xC0;
+    if (topBits == 0xC0 || topBits == 0x40) {
+        return BLE_ADDR_RANDOM;
+    }
+    return BLE_ADDR_PUBLIC;
+}
 
 static bool isSameDeviceMacPrefix(const String& mac1, const String& mac2, int maxLastByteDiff = 3) {
     if (mac1.length() < 17 || mac2.length() < 17) return false;
@@ -36,6 +95,7 @@ static bool isSameDeviceMacPrefix(const String& mac1, const String& mac2, int ma
 class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     void onResult(NimBLEAdvertisedDevice* advertisedDevice) {
         String devMac = advertisedDevice->getAddress().toString().c_str();
+        rememberPeripheralAddrType(devMac, advertisedDevice->getAddressType());
 
         String devName = advertisedDevice->getName().c_str();
         int rssi = advertisedDevice->getRSSI();
@@ -217,15 +277,23 @@ void startHostReconnectTask() {
             }
 
             if (!isScanningForMice) {
+                bool webMode = isWebServiceModeActive();
+                static bool s_lastScanWebMode = false;
                 NimBLEScan* pScan = NimBLEDevice::getScan();
+                if (pScan && pScan->isScanning() && s_lastScanWebMode != webMode) {
+                    pScan->stop();
+                }
                 if (pScan && !pScan->isScanning()) {
                     if (!globalScanCallbacks) globalScanCallbacks = new ScanCallbacks();
                     pScan->setAdvertisedDeviceCallbacks(globalScanCallbacks, false);
                     pScan->setActiveScan(true);
-                    pScan->setInterval(48);  // 30ms interval
-                    pScan->setWindow(24);    // 15ms window (50% duty cycle, clean radio coexistence)
+                    // Non-harmonic 33.75ms (54) avoids 30.00ms (itvl=24) phase lock with Windows BLE links;
+                    // lighter duty cycle in Web Service Mode keeps >=81% airtime free for SCAN_RSP & CONNECT_IND.
+                    pScan->setInterval(webMode ? 96 : 54);
+                    pScan->setWindow(webMode ? 18 : 24);
                     pScan->setDuplicateFilter(false);
                     pScan->start(0, false);  // Continuous non-blocking asynchronous scan
+                    s_lastScanWebMode = webMode;
                 }
             }
 
@@ -245,13 +313,15 @@ class MouseCallbacks : public NimBLEClientCallbacks {
     void onDisconnect(NimBLEClient* pClientArg) {
         logPrint("[BLE Host] Disconnected from mouse!");
         mouseConnected = false;
-        isConnectingToMouse = false;
         isCalibrated = false;
         // Shift PCs to standby profile when mouse is disconnected
         updateKvmPowerAndRateProfiles("", true);
-        // Instantly wake up the reconnect daemon without waiting for periodic timer tick
-        if (hostScanTaskHandle != NULL) {
-            xTaskNotifyGive(hostScanTaskHandle);
+        // Do not clear isConnectingToMouse or wake scan daemon prematurely while connectToMouse() owns the task!
+        if (!s_mouseTaskRunning) {
+            isConnectingToMouse = false;
+            if (hostScanTaskHandle != NULL) {
+                xTaskNotifyGive(hostScanTaskHandle);
+            }
         }
     }
     bool onConnParamsUpdateRequest(NimBLEClient* pClient, const ble_gap_upd_params* params) {
@@ -275,18 +345,19 @@ class MouseCallbacks : public NimBLEClientCallbacks {
 class KeyboardClientCallbacks : public NimBLEClientCallbacks {
     void onConnect(NimBLEClient* pClient) {
         logPrint("[BLE Host] Connected to Keyboard!");
-        kbConnected = true;
     }
     void onDisconnect(NimBLEClient* pClientArg) {
         logPrint("[BLE Host] Disconnected from Keyboard!");
         kbConnected = false;
         resetKeyboardPressedState();
-        isConnectingToKeyboard = false;
         pKbLedChar = nullptr;
         pKbBootLedChar = nullptr;
-        // Instantly wake up the reconnect daemon without waiting for periodic timer tick
-        if (hostScanTaskHandle != NULL) {
-            xTaskNotifyGive(hostScanTaskHandle);
+        // Do not clear isConnectingToKeyboard or wake scan daemon prematurely while connectToKeyboard() owns the task!
+        if (!s_kbTaskRunning) {
+            isConnectingToKeyboard = false;
+            if (hostScanTaskHandle != NULL) {
+                xTaskNotifyGive(hostScanTaskHandle);
+            }
         }
     }
     bool onConnParamsUpdateRequest(NimBLEClient* pClient, const ble_gap_upd_params* params) {
@@ -319,7 +390,66 @@ bool connectToKeyboard() {
     if (isScanningForMice) return false;
     if (targetKeyboardMac.length() == 0 && !advKbDevice) return false;
 
+    if (!s_kbConnMutex) {
+        s_kbConnMutex = xSemaphoreCreateMutex();
+    }
+    if (!s_centralGapMutex) {
+        s_centralGapMutex = xSemaphoreCreateMutex();
+    }
+    if (!s_kbConnMutex || xSemaphoreTake(s_kbConnMutex, 0) != pdTRUE) {
+        return false; // Another connectToKeyboard() task is already active
+    }
+
     isConnectingToKeyboard = true;
+    if (!s_centralGapMutex || xSemaphoreTake(s_centralGapMutex, pdMS_TO_TICKS(35000)) != pdTRUE) {
+        isConnectingToKeyboard = false;
+        xSemaphoreGive(s_kbConnMutex);
+        return false;
+    }
+
+    s_kbTaskRunning = true;
+    bool relaxedMouse = false;
+
+    auto finishKbConnect = [&](bool ok, bool wakeDaemon) -> bool {
+        s_kbTaskRunning = false;
+        isConnectingToKeyboard = false;
+        xSemaphoreGive(s_centralGapMutex);
+        xSemaphoreGive(s_kbConnMutex);
+        if (relaxedMouse) {
+            ble_gap_upd_params turboParams = {};
+            turboParams.itvl_min = 6;
+            turboParams.itvl_max = 6;
+            turboParams.latency = 44;
+            turboParams.supervision_timeout = 216;
+            for (int mTry = 0; mTry < 8; mTry++) {
+                if (!mouseConnected || !pMouseClient || !pMouseClient->isConnected()) break;
+                uint16_t mConn = pMouseClient->getConnId();
+                int uRc = ble_gap_update_params(mConn, &turboParams);
+                if (uRc == 0) {
+                    logPrint("[BLE Host] Restored 7.50ms Turbo for Mouse after Keyboard connect (conn: %d)", mConn);
+                    break;
+                }
+                if (uRc == BLE_HS_EALREADY || uRc == BLE_HS_EBUSY) {
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    continue;
+                }
+                break;
+            }
+        }
+        // Now that isConnectingToKeyboard is false, restore 7.50ms Turbo on active-layout Windows/macOS PCs
+        if (!isHostConnectingPeripheral()) {
+            updateKvmPowerAndRateProfiles("", true);
+            checkAndResumeAdvertising();
+        }
+        updateSmartAccumulatorProfile();
+        if (wakeDaemon && (!kbConnected || !mouseConnected)) {
+            startHostReconnectTask();
+            if (hostScanTaskHandle != NULL) {
+                xTaskNotifyGive(hostScanTaskHandle);
+            }
+        }
+        return ok;
+    };
 
     if (!pKbClient) {
         pKbClient = NimBLEDevice::createClient();
@@ -332,8 +462,7 @@ bool connectToKeyboard() {
 
     if (pKbClient->isConnected()) {
         kbConnected = true;
-        isConnectingToKeyboard = false;
-        return true;
+        return finishKbConnect(true, false);
     }
 
     NimBLEScan* pScan = NimBLEDevice::getScan();
@@ -358,7 +487,6 @@ bool connectToKeyboard() {
 
     // Dynamic Yield: Shift PCs AND already-connected Mouse out of 7.5ms while connecting keyboard
     // so ESP32-S3 controller never hits two-7.5ms-link rc=525 collisions during ble_gap_connect!
-    bool relaxedMouse = false;
     if (mouseConnected && pMouseClient && pMouseClient->isConnected()) {
         pMouseClient->updateConnParams(16, 24, 10, 216);
         relaxedMouse = true;
@@ -378,10 +506,11 @@ bool connectToKeyboard() {
     if (targetKbAdv) {
         kbAddr = targetKbAdv->getAddress();
         kbAddrType = targetKbAdv->getAddressType();
+        rememberPeripheralAddrType(kbAddr.toString().c_str(), kbAddrType);
         hasExactAddrType = true;
     } else if (targetKeyboardMac.length() > 0) {
-        kbAddr = NimBLEAddress(targetKeyboardMac.c_str(), BLE_ADDR_PUBLIC);
-        kbAddrType = BLE_ADDR_PUBLIC;
+        kbAddrType = resolveBestBleAddrType(targetKeyboardMac, hasExactAddrType);
+        kbAddr = NimBLEAddress(targetKeyboardMac.c_str(), kbAddrType);
     }
 
     // Direct Link-Layer Connection with OS-level adaptive retry for transient link states (rc=525, 574, etc.)
@@ -410,9 +539,12 @@ bool connectToKeyboard() {
                          err, NimBLEUtils::returnCodeToString(err), backoffMs);
                 vTaskDelay(pdMS_TO_TICKS(backoffMs));
             } else if (!hasExactAddrType && targetKeyboardMac.length() > 0) {
-                // Blind MAC fallback only if we didn't receive an exact advertisement packet
+                // Fallback to alternate address type once if address type was heuristic
                 uint8_t altType = (kbAddrType == BLE_ADDR_PUBLIC) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
                 connRes = pKbClient->connect(NimBLEAddress(targetKeyboardMac.c_str(), altType), false);
+                break;
+            } else {
+                break;
             }
         }
     }
@@ -422,26 +554,21 @@ bool connectToKeyboard() {
         targetKbAdv = nullptr;
     }
 
-    if (relaxedMouse && mouseConnected && pMouseClient && pMouseClient->isConnected()) {
-        pMouseClient->updateConnParams(6, 6, 44, 216);
-    }
-
     if (!connRes) {
         int errCode = pKbClient ? pKbClient->getLastError() : -1;
         logPrint("[BLE Host] Keyboard connection attempt failed: rc=%d (%s)", 
                  errCode, NimBLEUtils::returnCodeToString(errCode));
         vTaskDelay(pdMS_TO_TICKS(1500));
-        isConnectingToKeyboard = false;
-        updateKvmPowerAndRateProfiles("", true);
-        checkAndResumeAdvertising();
-        if (!kbConnected || !mouseConnected) startHostReconnectTask();
-        return false;
+        return finishKbConnect(false, true);
     }
 
     vTaskDelay(pdMS_TO_TICKS(150));
     logPrint("[BLE Host] Connected to Keyboard! Securing connection (Pairing)...");
     bool kbSecured = false;
     for (int secRetry = 0; secRetry < 6 && !kbSecured; secRetry++) {
+        if (!pKbClient->isConnected()) {
+            break;
+        }
         ble_gap_conn_desc d;
         if (ble_gap_conn_find(pKbClient->getConnId(), &d) == 0 && d.sec_state.encrypted) {
             kbSecured = true;
@@ -452,20 +579,33 @@ bool connectToKeyboard() {
             break;
         }
         int err = pKbClient->getLastError();
-        logPrint("[BLE Host] Keyboard secureConnection attempt %d/6 failed: rc=%d (%s). Waiting 350ms...",
+        logPrint("[BLE Host] Keyboard secureConnection attempt %d/6 failed: rc=%d (%s).",
                  secRetry + 1, err, NimBLEUtils::returnCodeToString(err));
+        // Stop immediately if link already closed or SMP rejected passkey / timed out (rc >= 0x500 or BLE_HS_ENOTCONN / BLE_HS_ETIMEOUT)
+        if (!pKbClient->isConnected() || err == BLE_HS_ENOTCONN || err == BLE_HS_ETIMEOUT || err >= 0x500) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(350));
     }
 
     if (!kbSecured) {
-        logPrint("[BLE Host] ❌ Keyboard link encryption FAILED! Disconnecting to re-attempt cleanly...");
-        pKbClient->disconnect();
-        vTaskDelay(pdMS_TO_TICKS(500));
-        isConnectingToKeyboard = false;
-        updateKvmPowerAndRateProfiles("", true);
-        checkAndResumeAdvertising();
-        if (!kbConnected || !mouseConnected) startHostReconnectTask();
-        return false;
+        bool shouldAbortPairing = false;
+        bool wasPinAttempt = handleWebKbPairFailure(shouldAbortPairing);
+        if (pKbClient->isConnected()) {
+            pKbClient->disconnect();
+        }
+        if (shouldAbortPairing) {
+            logPrint("[BLE Host] ⛔ Keyboard pairing aborted after 3 failed PIN attempts! Unbinding target keyboard.");
+            NimBLEDevice::deleteBond(kbAddr);
+            doConnectKeyboard = false;
+            saveKeyboardToNvsLayout("", "");
+            vTaskDelay(pdMS_TO_TICKS(400));
+            return finishKbConnect(false, false);
+        }
+        logPrint("[BLE Host] ❌ Keyboard link encryption FAILED!%s",
+                 wasPinAttempt ? " Waiting before next PIN attempt..." : " Re-attempting cleanly...");
+        vTaskDelay(pdMS_TO_TICKS(wasPinAttempt ? 800 : 500));
+        return finishKbConnect(false, targetKeyboardMac.length() > 0);
     }
     logPrint("[BLE Host] Keyboard connection secured!");
 
@@ -513,30 +653,85 @@ bool connectToKeyboard() {
         }
 
         kbConnected = true;
-        isConnectingToKeyboard = false;
         ble_gap_set_prefered_le_phy(pKbClient->getConnId(), BLE_GAP_LE_PHY_2M_MASK | BLE_GAP_LE_PHY_1M_MASK, BLE_GAP_LE_PHY_2M_MASK | BLE_GAP_LE_PHY_1M_MASK, 0);
         checkAndLogPhyStatus(pKbClient->getConnId(), "Keyboard");
         pKbClient->updateConnParams(16, 20, 20, 210);
         logPrint("[BLE Host] Keyboard FULLY CONNECTED & READY (%d active chars)!", subCount);
-        updateKvmPowerAndRateProfiles("", true);
-        checkAndResumeAdvertising();
-        return true;
+        notifyWebKbPairSuccess();
+        return finishKbConnect(true, false);
     } else {
         logPrint("[BLE Host] HID Service 0x1812 not found on Keyboard.");
-        pKbClient->disconnect();
-        isConnectingToKeyboard = false;
-        updateKvmPowerAndRateProfiles("", true);
-        checkAndResumeAdvertising();
-        if (!kbConnected || !mouseConnected) startHostReconnectTask();
-        return false;
+        if (pKbClient->isConnected()) {
+            pKbClient->disconnect();
+        }
+        return finishKbConnect(false, true);
     }
 }
+
+class FastMouseProbeCallbacks : public NimBLEAdvertisedDeviceCallbacks {
+    void onResult(NimBLEAdvertisedDevice* advertisedDevice) override {
+        if (!advertisedDevice || advDevice != nullptr || targetMouseMac.length() == 0) return;
+        String devMac = advertisedDevice->getAddress().toString().c_str();
+        if (devMac.equals(targetMouseMac)) {
+            rememberPeripheralAddrType(devMac, advertisedDevice->getAddressType());
+            advDevice = new NimBLEAdvertisedDevice(*advertisedDevice);
+            logPrint("[BLE Host] Fast probe scan found mouse: %s (name: %s)!",
+                     devMac.c_str(), advertisedDevice->getName().c_str());
+            NimBLEDevice::getScan()->stop();
+        }
+    }
+};
+static FastMouseProbeCallbacks* s_fastMouseProbeCbs = nullptr;
 
 bool connectToMouse() {
     if (isScanningForMice) return false;
     if (targetMouseMac.length() == 0 && !advDevice) return false;
 
+    if (!s_mouseConnMutex) {
+        s_mouseConnMutex = xSemaphoreCreateMutex();
+    }
+    if (!s_centralGapMutex) {
+        s_centralGapMutex = xSemaphoreCreateMutex();
+    }
+    if (!s_mouseConnMutex || xSemaphoreTake(s_mouseConnMutex, 0) != pdTRUE) {
+        return false;
+    }
+
     isConnectingToMouse = true;
+    if (!s_centralGapMutex || xSemaphoreTake(s_centralGapMutex, pdMS_TO_TICKS(35000)) != pdTRUE) {
+        isConnectingToMouse = false;
+        xSemaphoreGive(s_mouseConnMutex);
+        return false;
+    }
+
+    s_mouseTaskRunning = true;
+
+    auto finishMouseConnect = [&](bool ok, bool wakeDaemon) -> bool {
+        s_mouseTaskRunning = false;
+        isConnectingToMouse = false;
+        xSemaphoreGive(s_centralGapMutex);
+        xSemaphoreGive(s_mouseConnMutex);
+        // Clear isConnectingToMouse BEFORE updating PC rate profiles & advertising so Windows PCs enter 7.50ms Turbo!
+        if (ok && mouseConnected && !isCalibrated) {
+            scheduleBootCalibration();
+            if (!isCalibrated && !isHostConnectingPeripheral()) {
+                updateKvmPowerAndRateProfiles("", true);
+            }
+        } else if (!isHostConnectingPeripheral()) {
+            updateKvmPowerAndRateProfiles("", true);
+        }
+        if (!isHostConnectingPeripheral()) {
+            checkAndResumeAdvertising();
+        }
+        updateSmartAccumulatorProfile();
+        if (wakeDaemon && (!kbConnected || !mouseConnected)) {
+            startHostReconnectTask();
+            if (hostScanTaskHandle != NULL) {
+                xTaskNotifyGive(hostScanTaskHandle);
+            }
+        }
+        return ok;
+    };
 
     if (!pMouseClient) {
         pMouseClient = NimBLEDevice::createClient();
@@ -550,30 +745,12 @@ bool connectToMouse() {
 
     if (pMouseClient->isConnected()) {
         mouseConnected = true;
-        isConnectingToMouse = false;
-        return true;
+        return finishMouseConnect(true, false);
     }
 
-    if (!advDevice && targetMouseMac.length() > 0) {
-        logPrint("[BLE Host] Performing targeted fast probe scan for mouse (%s)...", targetMouseMac.c_str());
-        NimBLEScan* pScan = NimBLEDevice::getScan();
-        if (pScan) {
-            pScan->setActiveScan(true);
-            pScan->setInterval(48); // 30ms interval
-            pScan->setWindow(24);   // 15ms window (50% duty cycle)
-            NimBLEScanResults results = pScan->start(2, false);
-            for (int i = 0; i < results.getCount(); i++) {
-                NimBLEAdvertisedDevice dev = results.getDevice(i);
-                String devMac = dev.getAddress().toString().c_str();
-                String devName = dev.getName().c_str();
-                if (devMac == targetMouseMac) {
-                    advDevice = new NimBLEAdvertisedDevice(dev);
-                    logPrint("[BLE Host] Fast probe scan found mouse: %s (name: %s)!", devMac.c_str(), devName.c_str());
-                    break;
-                }
-            }
-            pScan->clearResults();
-        }
+    bool knownExactMouseType = false;
+    if (targetMouseMac.length() > 0) {
+        resolveBestBleAddrType(targetMouseMac, knownExactMouseType);
     }
 
     NimBLEScan* pScan = NimBLEDevice::getScan();
@@ -596,6 +773,27 @@ bool connectToMouse() {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
+    if (!advDevice && !knownExactMouseType && targetMouseMac.length() > 0) {
+        logPrint("[BLE Host] Performing targeted fast probe scan for mouse (%s)...", targetMouseMac.c_str());
+        if (pScan) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            if (!s_fastMouseProbeCbs) {
+                s_fastMouseProbeCbs = new FastMouseProbeCallbacks();
+            }
+            pScan->setAdvertisedDeviceCallbacks(s_fastMouseProbeCbs, false);
+            pScan->setActiveScan(true);
+            pScan->setInterval(48); // 30ms interval
+            pScan->setWindow(36);   // 22.5ms window for fast immediate catch
+            pScan->setDuplicateFilter(false);
+            pScan->start(2, false); // Stops immediately in <100ms via FastMouseProbeCallbacks once targetMouseMac is seen!
+            pScan->clearResults();
+
+            if (globalScanCallbacks) {
+                pScan->setAdvertisedDeviceCallbacks(globalScanCallbacks, false);
+            }
+        }
+    }
+
     // Dynamic Yield: Shift PCs AND already-connected Keyboard out of tight intervals while connecting mouse
     updateKvmPowerAndRateProfiles("", true);
     vTaskDelay(pdMS_TO_TICKS(650));
@@ -612,10 +810,11 @@ bool connectToMouse() {
     if (targetAdv) {
         mouseAddr = targetAdv->getAddress();
         mouseAddrType = targetAdv->getAddressType();
+        rememberPeripheralAddrType(mouseAddr.toString().c_str(), mouseAddrType);
         hasExactMouseAddrType = true;
     } else if (targetMouseMac.length() > 0) {
-        mouseAddr = NimBLEAddress(targetMouseMac.c_str(), BLE_ADDR_PUBLIC);
-        mouseAddrType = BLE_ADDR_PUBLIC;
+        mouseAddrType = resolveBestBleAddrType(targetMouseMac, hasExactMouseAddrType);
+        mouseAddr = NimBLEAddress(targetMouseMac.c_str(), mouseAddrType);
     }
 
     // Direct Link-Layer Connection with OS-level adaptive phase-sliding retry for transient link states (rc=525, 574, etc.)
@@ -643,9 +842,12 @@ bool connectToMouse() {
                          err, NimBLEUtils::returnCodeToString(err), backoffMs);
                 vTaskDelay(pdMS_TO_TICKS(backoffMs));
             } else if (!hasExactMouseAddrType && targetMouseMac.length() > 0) {
-                // Blind MAC fallback only if we didn't receive an exact advertisement packet
+                // Fallback to alternate address type once if address type was heuristic
                 uint8_t altType = (mouseAddrType == BLE_ADDR_PUBLIC) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
                 connRes = pMouseClient->connect(NimBLEAddress(targetMouseMac.c_str(), altType), false);
+                break;
+            } else {
+                break;
             }
         }
     }
@@ -660,15 +862,20 @@ bool connectToMouse() {
         logPrint("[BLE Host] Connection attempt failed: rc=%d (%s)", 
                  errCode, NimBLEUtils::returnCodeToString(errCode));
         vTaskDelay(pdMS_TO_TICKS(1500));
-        isConnectingToMouse = false;
-        updateKvmPowerAndRateProfiles("", true);
-        if (!kbConnected || !mouseConnected) startHostReconnectTask();
-        return false;
+        return finishMouseConnect(false, true);
     }
+
+    bool wasMouseBonded = NimBLEDevice::isBonded(mouseAddr) ||
+                          (targetMouseMac.length() > 0 && (
+                              NimBLEDevice::isBonded(NimBLEAddress(targetMouseMac.c_str(), BLE_ADDR_RANDOM)) ||
+                              NimBLEDevice::isBonded(NimBLEAddress(targetMouseMac.c_str(), BLE_ADDR_PUBLIC))));
 
     logPrint("[BLE Host] Connected to mouse! Securing connection (Pairing)...");
     bool mouseSecured = false;
     for (int secRetry = 0; secRetry < 6 && !mouseSecured; secRetry++) {
+        if (!pMouseClient->isConnected()) {
+            break;
+        }
         ble_gap_conn_desc d;
         if (ble_gap_conn_find(pMouseClient->getConnId(), &d) == 0 && d.sec_state.encrypted) {
             mouseSecured = true;
@@ -679,30 +886,45 @@ bool connectToMouse() {
             break;
         }
         int err = pMouseClient->getLastError();
-        logPrint("[BLE Host] Mouse secureConnection attempt %d/6 failed: rc=%d (%s). Waiting 350ms...",
+        logPrint("[BLE Host] Mouse secureConnection attempt %d/6 failed: rc=%d (%s).",
                  secRetry + 1, err, NimBLEUtils::returnCodeToString(err));
+        if (!pMouseClient->isConnected() || err == BLE_HS_ENOTCONN || err == BLE_HS_ETIMEOUT || err >= 0x500) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(350));
     }
 
     if (!mouseSecured) {
         logPrint("[BLE Host] ❌ Mouse link encryption FAILED! Disconnecting to re-attempt cleanly...");
-        pMouseClient->disconnect();
+        if (pMouseClient->isConnected()) {
+            pMouseClient->disconnect();
+        }
         vTaskDelay(pdMS_TO_TICKS(500));
-        isConnectingToMouse = false;
-        updateKvmPowerAndRateProfiles("", true);
-        if (!kbConnected || !mouseConnected) startHostReconnectTask();
-        return false;
+        return finishMouseConnect(false, true);
     }
     logPrint("[BLE Host] Mouse connection secured!");
 
     NimBLERemoteService* pService = pMouseClient->getService(hidServiceUUID);
     if (pService != nullptr) {
         std::vector<NimBLERemoteCharacteristic*>* pChars = pService->getCharacteristics(true);
-        for (auto &pChar : *pChars) {
-            if (pChar->getUUID() == reportCharUUID) {
-                if(pChar->canNotify()) {
-                    pChar->subscribe(true, MouseNotifyCallback, true); // Synchronous: waits for ATT_WRITE_RSP confirmation
-                    logPrint("[BLE Host] Subscribed to HID report (Acknowledged)!");
+        if (pChars != nullptr) {
+            if (!wasMouseBonded) {
+                // Complete standard HOGP Host enumeration (HID Info 0x2A4A, Protocol Mode 0x2A4E, Report Map 0x2A4B)
+                // on initial pairing so Logitech MX Master 3S exits fast-blink pairing mode immediately without a 26s drop!
+                for (auto &pChar : *pChars) {
+                    NimBLEUUID cu = pChar->getUUID();
+                    if ((cu == NimBLEUUID((uint16_t)0x2A4A) || cu == NimBLEUUID((uint16_t)0x2A4B) || cu == NimBLEUUID((uint16_t)0x2A4E)) && pChar->canRead()) {
+                        std::string val = pChar->readValue();
+                        logPrint("[BLE Host] HOGP pairing init read %s (%u bytes)", cu.toString().c_str(), (unsigned)val.length());
+                    }
+                }
+            }
+            for (auto &pChar : *pChars) {
+                if (pChar->getUUID() == reportCharUUID) {
+                    if (pChar->canNotify()) {
+                        pChar->subscribe(true, MouseNotifyCallback, true); // Synchronous: waits for ATT_WRITE_RSP confirmation
+                        logPrint("[BLE Host] Subscribed to HID report (Acknowledged)!");
+                    }
                 }
             }
         }
@@ -715,24 +937,13 @@ bool connectToMouse() {
             pMouseClient->updateConnParams(6, 6, 44, 216);
         }
     } else {
-        pMouseClient->disconnect();
-        isConnectingToMouse = false;
-        updateKvmPowerAndRateProfiles("", true);
-        checkAndResumeAdvertising();
-        if (!kbConnected || !mouseConnected) startHostReconnectTask();
-        return false;
+        if (pMouseClient->isConnected()) {
+            pMouseClient->disconnect();
+        }
+        return finishMouseConnect(false, true);
     }
     mouseConnected = true;
-    isConnectingToMouse = false;
-    if (!isCalibrated) {
-        scheduleBootCalibration();
-    } else {
-        updateKvmPowerAndRateProfiles(monitors[currentMonitorIndex].mac, true);
-    }
-    checkAndResumeAdvertising();
-    updateSmartAccumulatorProfile();
-    if (!kbConnected) startHostReconnectTask();
-    return true;
+    return finishMouseConnect(true, !kbConnected);
 }
 
 uint16_t getBleMouseConnItvl() {

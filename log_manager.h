@@ -35,9 +35,10 @@ void log_manager_stream_web_file(const String& requestedName, bool isBleSource);
 void log_manager_dump_uart_file(const String& selector);
 void log_manager_print_uart_list();
 
-// Delete a single log file or clear all log files
+// Delete a single log file, clear all log files, or format LittleFS + reset log NVS counter for Factory Reset
 bool log_manager_delete_file(const String& filename);
 int log_manager_clear_all();
+bool log_manager_factory_reset_storage();
 
 // Real-time wall clock (HH:MM:SS.mmm without date) & BLE Live Log stream controls
 void log_manager_sync_time_ms(uint32_t msOfDay);

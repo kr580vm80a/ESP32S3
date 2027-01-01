@@ -22,7 +22,7 @@
 #ifdef CONFIG_BT_NIMBLE_MAX_CCCDS
 #undef CONFIG_BT_NIMBLE_MAX_CCCDS
 #endif
-#define CONFIG_BT_NIMBLE_MAX_CCCDS 32
+#define CONFIG_BT_NIMBLE_MAX_CCCDS 80
 
 /** @brief Un-comment to enable storing the timestamp when an attribute value is updated\n
  *  This allows for checking the last update time using getTimeStamp() or getValue(time_t*)\n

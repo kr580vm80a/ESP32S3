@@ -536,7 +536,10 @@ ble_sm_persist_keys(struct ble_sm_proc *proc)
     ble_hs_lock();
 
     conn = ble_hs_conn_find(proc->conn_handle);
-    BLE_HS_DBG_ASSERT(conn != NULL);
+    if (conn == NULL) {
+        ble_hs_unlock();
+        return;
+    }
 
     /* If we got an identity address, use that for key storage. */
     if (proc->peer_keys.addr_valid) {
@@ -1384,6 +1387,12 @@ ble_sm_ltk_req_rx(const struct ble_hci_ev_le_subev_lt_key_req *ev)
     memset(&res, 0, sizeof res);
 
     ble_hs_lock();
+    conn = ble_hs_conn_find(conn_handle);
+    if (conn == NULL) {
+        ble_hs_unlock();
+        return BLE_HS_ENOTCONN;
+    }
+
     proc = ble_sm_proc_find(conn_handle, BLE_SM_PROC_STATE_NONE, 0, NULL);
     if (proc == NULL) {
         /* The peer is attempting to restore a encrypted connection via the
@@ -1423,7 +1432,6 @@ ble_sm_ltk_req_rx(const struct ble_hci_ev_le_subev_lt_key_req *ev)
     }
 
     if (restore) {
-        conn = ble_hs_conn_find_assert(conn_handle);
         ble_hs_conn_addrs(conn, &addrs);
         memcpy(peer_id_addr, addrs.peer_id_addr.val, 6);
     }
@@ -1840,6 +1848,13 @@ ble_sm_pair_req_rx(uint16_t conn_handle, struct os_mbuf **om,
 
     ble_hs_lock();
 
+    conn = ble_hs_conn_find(conn_handle);
+    if (conn == NULL) {
+        ble_hs_unlock();
+        res->app_status = BLE_HS_ENOTCONN;
+        return;
+    }
+
     proc = ble_sm_proc_alloc();
     if (proc != NULL) {
         proc->conn_handle = conn_handle;
@@ -1849,7 +1864,6 @@ ble_sm_pair_req_rx(uint16_t conn_handle, struct os_mbuf **om,
         proc->pair_req[0] = BLE_SM_OP_PAIR_REQ;
         memcpy(proc->pair_req + 1, req, sizeof(*req));
 
-        conn = ble_hs_conn_find_assert(proc->conn_handle);
         if (conn->bhc_flags & BLE_HS_CONN_F_MASTER) {
             res->sm_err = BLE_SM_ERR_CMD_NOT_SUPP;
             res->app_status = BLE_HS_SM_US_ERR(BLE_SM_ERR_CMD_NOT_SUPP);
@@ -1998,7 +2012,12 @@ ble_sm_sec_req_rx(uint16_t conn_handle, struct os_mbuf **om,
 
     ble_hs_lock();
 
-    conn = ble_hs_conn_find_assert(conn_handle);
+    conn = ble_hs_conn_find(conn_handle);
+    if (conn == NULL) {
+        ble_hs_unlock();
+        res->app_status = BLE_HS_ENOTCONN;
+        return;
+    }
     if (!(conn->bhc_flags & BLE_HS_CONN_F_MASTER)) {
         res->app_status = BLE_HS_SM_US_ERR(BLE_SM_ERR_CMD_NOT_SUPP);
         res->sm_err = BLE_SM_ERR_CMD_NOT_SUPP;
@@ -2175,7 +2194,12 @@ ble_sm_key_exch_exec(struct ble_sm_proc *proc, struct ble_sm_result *res,
             goto err;
         }
 
-        conn = ble_hs_conn_find_assert(proc->conn_handle);
+        conn = ble_hs_conn_find(proc->conn_handle);
+        if (conn == NULL) {
+            os_mbuf_free_chain(txom);
+            rc = BLE_HS_ENOTCONN;
+            goto err;
+        }
         ble_hs_conn_addrs(conn, &addrs);
 
 #if MYNEWT_VAL(BLE_HOST_BASED_PRIVACY)

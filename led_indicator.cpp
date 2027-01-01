@@ -47,12 +47,33 @@ void led_indicator_trigger_flash(int targetOs, uint32_t durationMs) {
 }
 
 static bool isWebActive = false;
+static volatile BootButtonLedState bootLedOverride = BOOT_LED_NONE;
 
 void led_indicator_set_web_service_active(bool active) {
     isWebActive = active;
 }
 
+void led_indicator_set_boot_override(BootButtonLedState state) {
+    bootLedOverride = state;
+}
+
 void led_indicator_loop() {
+    BootButtonLedState overrideState = bootLedOverride;
+    if (overrideState == BOOT_LED_OFF) {
+        setRgb(0, 0, 0);
+        return;
+    } else if (overrideState == BOOT_LED_FAST_RED) {
+        bool blinkOn = ((millis() / 100) % 2) == 0;
+        setRgb(blinkOn ? 60 : 0, 0, 0);
+        return;
+    } else if (overrideState == BOOT_LED_WEB_PREVIEW) {
+        setRgb(20, 0, 30);
+        return;
+    } else if (overrideState == BOOT_LED_SOLID_RED) {
+        setRgb(25, 0, 0);
+        return;
+    }
+
     if (isWebActive) {
         // Mode: Solid PURPLE continuously while Web Service is active
         setRgb(20, 0, 30);
